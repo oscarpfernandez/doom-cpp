@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.hpp"
+#include "core/math.hpp"
 #include "game/entity.hpp"
 #include "render/framebuffer.hpp"
 #include "render/hud.hpp"
@@ -35,6 +36,8 @@ struct InputState {
     bool right_pressed = false;   // settings adjust
     bool confirm_pressed = false; // menu confirm
     bool restart_pressed = false;
+    bool save_pressed = false;    // F5 quicksave
+    bool load_pressed = false;    // F9 quickload
     bool mouse_clicked = false;   // left click edge-trigger
     bool mouse_moved = false;     // cursor moved in menu
     int mouse_x = -1;             // logical 0..319
@@ -65,6 +68,8 @@ struct InputState {
         right_pressed |= src.right_pressed;
         confirm_pressed |= src.confirm_pressed;
         restart_pressed |= src.restart_pressed;
+        save_pressed |= src.save_pressed;
+        load_pressed |= src.load_pressed;
         mouse_clicked |= src.mouse_clicked;
         mouse_moved |= src.mouse_moved;
         if (src.mouse_x >= 0) mouse_x = src.mouse_x;
@@ -87,6 +92,8 @@ struct InputState {
         right_pressed = false;
         confirm_pressed = false;
         restart_pressed = false;
+        save_pressed = false;
+        load_pressed = false;
         mouse_clicked = false;
         mouse_moved = false;
         weapon_select = -1;
@@ -105,6 +112,9 @@ public:
     void ReturnToMainMenu();
     bool AdvanceToNextLevel();
     std::string NextMapName() const;
+    bool SaveGame(const std::string& slot = "quick");
+    bool LoadGame(const std::string& slot = "quick");
+    void RefreshSaveSlots();
 
     // Runs one 35 Hz fixed game tic
     void Tick(const InputState& input);
@@ -165,7 +175,7 @@ private:
                      const std::string& wad_prefix, const std::string& frames,
                      int frame_tics, const std::string& fallback_spr,
                      double scale, bool centered);
-    void ActivateLineSpecial(Linedef& ld);
+    bool ActivateLineSpecial(Linedef& ld);
     void CheckWalkTriggers(double prev_x, double prev_y, double cur_x, double cur_y);
     void UpdateSectors();
     void UpdateEntityVertical(Entity& e, size_t idx, bool flying);
@@ -173,9 +183,12 @@ private:
     void ProcessCheats(const std::string& typed);
     void PrintConsole(const std::string& line);
     void RenderConsole(Framebuffer& fb) const;
-    void DamageEntity(Entity& e, int amount);
+    void DamageEntity(Entity& e, int amount, uint32_t attacker_id = 0, bool from_player = true);
     void DamagePlayer(int amount, const std::string& msg = "",
                       bool has_src = false, double src_x = 0.0, double src_y = 0.0);
+    void CheckBossDeath(EnemyArchetype arch);
+    void FireBfgTracers(double yaw);
+    void UpdateIconOfSin();
     void ShowMessage(const std::string& msg, int duration_tics = 105);
     void PlaySpatial(SfxId id, double wx, double wy, float base_volume = 0.85f);
     void ComputeSpatial(double wx, double wy, float& out_gain, float& out_pan, bool& out_occluded) const;
@@ -198,10 +211,22 @@ private:
 
     GameMode mode_ = GameMode::Title;
     GameMode settings_return_mode_ = GameMode::Title;
+    GameMode saveload_return_mode_ = GameMode::Title;
+    std::array<SaveSlotInfo, kSaveSlotCount> save_slots_{};
     int menu_selection_ = 0;
     bool fullscreen_dirty_ = false;
     bool automap_open_ = false;
     bool automap_reveal_all_ = false;
+    bool has_comp_map_ = false;
+    uint32_t next_entity_id_ = 1;
+    bool has_boss_shooter_ = false;
+    double boss_shooter_x_ = 0.0;
+    double boss_shooter_y_ = 0.0;
+    double boss_shooter_z_ = 0.0;
+    int boss_cube_timer_ = 105;
+    size_t boss_target_idx_ = 0;
+    std::vector<Vec3> boss_targets_;
+    std::array<bool, 4> boss_deaths_fired_ = {false, false, false, false};
     bool console_open_ = false;
     std::string console_input_;
     std::vector<std::string> console_log_;

@@ -38,6 +38,7 @@ enum class SfxId : int {
     PowerUp,
     PlayerDeath,
     PlayerDeathHigh,
+    SuperShotgun,
     Count
 };
 

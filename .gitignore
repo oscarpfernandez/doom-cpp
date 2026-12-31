@@ -38,6 +38,7 @@ Testing/
 # Temporary test outputs & logs
 *.ppm
 *.log
+/saves/
 
 # IDEs & editors
 .idea/

@@ -9,7 +9,8 @@ void AutomapRenderer::Render(Framebuffer& fb, const MapData& map,
                              const PlayerState& player,
                              const std::vector<Entity>& entities,
                              bool reveal_all,
-                             int view_height) {
+                             int view_height,
+                             bool comp_map) {
     const int vh = std::max(64, std::min(kScreenHeight, view_height));
     // Classic dark CRT background inside the view area
     fb.FillRect(0, 0, kScreenWidth, vh, PackRGBA(6, 10, 6));
@@ -42,7 +43,7 @@ void AutomapRenderer::Render(Framebuffer& fb, const MapData& map,
 
     // Draw linedefs
     for (const auto& ld : map.linedefs) {
-        if (!reveal_all && !ld.seen) continue;
+        if (!reveal_all && !comp_map && !ld.seen) continue;
         if (ld.v1 < 0 || ld.v2 < 0 ||
             static_cast<size_t>(ld.v1) >= map.vertices.size() ||
             static_cast<size_t>(ld.v2) >= map.vertices.size()) {
@@ -52,10 +53,20 @@ void AutomapRenderer::Render(Framebuffer& fb, const MapData& map,
         const auto& v2 = map.vertices[ld.v2];
 
         uint32_t col = PackRGBA(195, 52, 40); // solid wall (classic DOOM red)
-        if (ld.special == LineSpecial::ExitLevel) {
+        if (!ld.seen && comp_map && !reveal_all) {
+            col = PackRGBA(108, 108, 114); // PMAP unvisited walls in classic gray
+        } else if (ld.flags & kLineSecret) {
+            col = PackRGBA(195, 52, 40); // hide secret walls as solid red
+        } else if (ld.special == LineSpecial::ExitLevel) {
             col = PackRGBA(70, 255, 110); // exit switch green
-        } else if (ld.special == LineSpecial::DoorNormal || ld.special == LineSpecial::DoorYellowKey) {
-            col = PackRGBA(240, 215, 50); // door yellow
+        } else if (ld.special == LineSpecial::DoorBlueKey || ld.required_key == 1) {
+            col = PackRGBA(65, 145, 255); // blue key door
+        } else if (ld.special == LineSpecial::DoorYellowKey || ld.required_key == 2) {
+            col = PackRGBA(240, 220, 50); // yellow key door
+        } else if (ld.special == LineSpecial::DoorRedKey || ld.required_key == 3) {
+            col = PackRGBA(255, 65, 65); // red key door
+        } else if (ld.special == LineSpecial::DoorNormal || ld.special == LineSpecial::DoorClose) {
+            col = PackRGBA(240, 215, 50); // normal door yellow
         } else if (ld.back_side >= 0) {
             col = PackRGBA(120, 88, 56); // floor/ceil height change brown
         }

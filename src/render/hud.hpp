@@ -14,8 +14,16 @@ enum class GameMode : uint8_t {
     Playing,
     Paused,
     Settings,
+    SaveGame,
+    LoadGame,
     GameOver,
     LevelClear,
+};
+
+constexpr int kSaveSlotCount = 6;
+struct SaveSlotInfo {
+    bool exists = false;
+    std::string label;
 };
 
 struct IntermissionStats {
@@ -42,7 +50,8 @@ public:
                              bool automap_open = false,
                              const DoomAssets* assets = nullptr,
                              const IntermissionStats* stats = nullptr,
-                             const EngineConfig* config = nullptr);
+                             const EngineConfig* config = nullptr,
+                             const SaveSlotInfo* save_slots = nullptr);
 
 private:
     static void DrawFace(Framebuffer& fb, int x, int y, const PlayerState& player, int tick_count);

@@ -30,47 +30,163 @@ bool IsMapMarkerName(const std::string& n) {
 struct SpecialInfo {
     LineSpecial special = LineSpecial::None;
     bool walk_trigger = false;
+    bool gun_trigger = false;
     bool one_shot = false;
+    bool manual_door = false;
+    bool stay_open = false;
+    bool fast = false;
+    bool monster_only = false;
+    int target_mode = 0;
+    int required_key = 0; // 0=none, 1=blue, 2=yellow, 3=red
 };
 
 SpecialInfo MapWadLineSpecial(int raw) {
+    SpecialInfo si;
     switch (raw) {
-        // Doors
-        case 1:   case 63:  case 117: return {LineSpecial::DoorNormal, false, false};
-        case 31:  case 103: case 118: return {LineSpecial::DoorNormal, false, true};
-        case 4:   case 86:  case 90:  case 105: return {LineSpecial::DoorNormal, true, false};
-        case 2:   case 3:   case 16:  case 108: return {LineSpecial::DoorNormal, true, true};
-        // Locked doors
-        case 26: return {LineSpecial::DoorBlueKey, false, false};
-        case 32: return {LineSpecial::DoorBlueKey, false, true};
-        case 27: return {LineSpecial::DoorYellowKey, false, false};
-        case 34: return {LineSpecial::DoorYellowKey, false, true};
-        case 28: return {LineSpecial::DoorRedKey, false, false};
-        case 33: return {LineSpecial::DoorRedKey, false, true};
+        // Manual Doors (DR / D1)
+        case 1:   si.special = LineSpecial::DoorNormal; si.manual_door = true; break;
+        case 31:  si.special = LineSpecial::DoorNormal; si.manual_door = true; si.one_shot = true; si.stay_open = true; break;
+        case 117: si.special = LineSpecial::DoorNormal; si.manual_door = true; si.fast = true; break;
+        case 118: si.special = LineSpecial::DoorNormal; si.manual_door = true; si.one_shot = true; si.stay_open = true; si.fast = true; break;
+
+        // Locked Manual Doors (DR / D1)
+        case 26: si.special = LineSpecial::DoorBlueKey;   si.manual_door = true; si.required_key = 1; break;
+        case 32: si.special = LineSpecial::DoorBlueKey;   si.manual_door = true; si.one_shot = true; si.stay_open = true; si.required_key = 1; break;
+        case 27: si.special = LineSpecial::DoorYellowKey; si.manual_door = true; si.required_key = 2; break;
+        case 34: si.special = LineSpecial::DoorYellowKey; si.manual_door = true; si.one_shot = true; si.stay_open = true; si.required_key = 2; break;
+        case 28: si.special = LineSpecial::DoorRedKey;    si.manual_door = true; si.required_key = 3; break;
+        case 33: si.special = LineSpecial::DoorRedKey;    si.manual_door = true; si.one_shot = true; si.stay_open = true; si.required_key = 3; break;
+
+        // Remote Switch Doors (SR / S1)
+        case 63:  si.special = LineSpecial::DoorNormal; break;
+        case 29:  si.special = LineSpecial::DoorNormal; si.one_shot = true; break;
+        case 61:  si.special = LineSpecial::DoorNormal; si.stay_open = true; break;
+        case 103: si.special = LineSpecial::DoorNormal; si.one_shot = true; si.stay_open = true; break;
+        case 114: si.special = LineSpecial::DoorNormal; si.fast = true; break;
+        case 111: si.special = LineSpecial::DoorNormal; si.one_shot = true; si.fast = true; break;
+        case 115: si.special = LineSpecial::DoorNormal; si.stay_open = true; si.fast = true; break;
+        case 112: si.special = LineSpecial::DoorNormal; si.one_shot = true; si.stay_open = true; si.fast = true; break;
+        case 42:  si.special = LineSpecial::DoorClose; break;
+        case 50:  si.special = LineSpecial::DoorClose; si.one_shot = true; break;
+        case 116: si.special = LineSpecial::DoorClose; si.fast = true; break;
+        case 113: si.special = LineSpecial::DoorClose; si.one_shot = true; si.fast = true; break;
+
+        // Locked Remote Switch Doors (blazing, stay open)
+        case 99:  si.special = LineSpecial::DoorBlueKey;   si.stay_open = true; si.fast = true; si.required_key = 1; break;
+        case 133: si.special = LineSpecial::DoorBlueKey;   si.one_shot = true; si.stay_open = true; si.fast = true; si.required_key = 1; break;
+        case 134: si.special = LineSpecial::DoorRedKey;    si.stay_open = true; si.fast = true; si.required_key = 3; break;
+        case 135: si.special = LineSpecial::DoorRedKey;    si.one_shot = true; si.stay_open = true; si.fast = true; si.required_key = 3; break;
+        case 136: si.special = LineSpecial::DoorYellowKey; si.stay_open = true; si.fast = true; si.required_key = 2; break;
+        case 137: si.special = LineSpecial::DoorYellowKey; si.one_shot = true; si.stay_open = true; si.fast = true; si.required_key = 2; break;
+
+        // Walkover Doors (WR / W1)
+        case 90:  si.special = LineSpecial::DoorNormal; si.walk_trigger = true; break;
+        case 4:   si.special = LineSpecial::DoorNormal; si.walk_trigger = true; si.one_shot = true; break;
+        case 86:  si.special = LineSpecial::DoorNormal; si.walk_trigger = true; si.stay_open = true; break;
+        case 2:   si.special = LineSpecial::DoorNormal; si.walk_trigger = true; si.one_shot = true; si.stay_open = true; break;
+        case 16:  si.special = LineSpecial::DoorNormal; si.walk_trigger = true; si.one_shot = true; break;
+        case 75:  si.special = LineSpecial::DoorClose;  si.walk_trigger = true; break;
+        case 76:  si.special = LineSpecial::DoorClose;  si.walk_trigger = true; break;
+        case 105: si.special = LineSpecial::DoorNormal; si.walk_trigger = true; si.fast = true; break;
+        case 108: si.special = LineSpecial::DoorNormal; si.walk_trigger = true; si.one_shot = true; si.fast = true; break;
+        case 106: si.special = LineSpecial::DoorNormal; si.walk_trigger = true; si.stay_open = true; si.fast = true; break;
+        case 109: si.special = LineSpecial::DoorNormal; si.walk_trigger = true; si.one_shot = true; si.stay_open = true; si.fast = true; break;
+        case 3:   si.special = LineSpecial::DoorClose;  si.walk_trigger = true; si.one_shot = true; break;
+        case 107: si.special = LineSpecial::DoorClose;  si.walk_trigger = true; si.fast = true; break;
+        case 110: si.special = LineSpecial::DoorClose;  si.walk_trigger = true; si.one_shot = true; si.fast = true; break;
+
+        // Gun-triggered Doors (GR)
+        case 46: si.special = LineSpecial::DoorNormal; si.gun_trigger = true; si.stay_open = true; break;
+
         // Exits
-        case 11: case 51: return {LineSpecial::ExitLevel, false, true};
-        case 52: case 124: return {LineSpecial::ExitLevel, true, true};
+        case 11: case 51:  si.special = LineSpecial::ExitLevel; si.one_shot = true; break;
+        case 52: case 124: si.special = LineSpecial::ExitLevel; si.walk_trigger = true; si.one_shot = true; break;
+
         // Lifts
-        case 62: case 123: return {LineSpecial::LiftLower, false, false};
-        case 21: case 122: return {LineSpecial::LiftLower, false, true};
-        case 88: case 120: return {LineSpecial::LiftLower, true, false};
-        case 10: case 121: return {LineSpecial::LiftLower, true, true};
-        // Floor Lower
-        case 19: case 36: case 37: case 38: return {LineSpecial::FloorLower, true, true};
-        case 60: case 70: case 71: case 82: case 83: case 98: case 102:
-            return {LineSpecial::FloorLower, false, false};
-        case 23: return {LineSpecial::FloorLower, false, true};
-        // Floor Raise
-        case 5:  case 7:  case 22: case 56: case 100: case 127:
-            return {LineSpecial::FloorRaise, true, true};
-        case 64: case 65: case 68: case 69: case 91: case 95:
-            return {LineSpecial::FloorRaise, false, false};
-        case 18: case 20: return {LineSpecial::FloorRaise, false, true};
-        // Teleporters
-        case 97: case 126: return {LineSpecial::Teleport, true, false};
-        case 39: case 125: return {LineSpecial::Teleport, true, true};
-        default: return {};
+        case 62:  si.special = LineSpecial::LiftLower; break;
+        case 123: si.special = LineSpecial::LiftLower; si.fast = true; break;
+        case 21:  si.special = LineSpecial::LiftLower; si.one_shot = true; break;
+        case 122: si.special = LineSpecial::LiftLower; si.one_shot = true; si.fast = true; break;
+        case 88:  si.special = LineSpecial::LiftLower; si.walk_trigger = true; break;
+        case 120: si.special = LineSpecial::LiftLower; si.walk_trigger = true; si.fast = true; break;
+        case 10:  si.special = LineSpecial::LiftLower; si.walk_trigger = true; si.one_shot = true; break;
+        case 121: si.special = LineSpecial::LiftLower; si.walk_trigger = true; si.one_shot = true; si.fast = true; break;
+        case 87:  si.special = LineSpecial::LiftPerpetual; si.walk_trigger = true; break;
+        case 89:  si.special = LineSpecial::LiftStop; si.walk_trigger = true; break;
+
+        // Floor Lower (target_mode: 0=lowest adj, 1=highest adj, 2=highest adj + 8)
+        case 37: case 38: si.special = LineSpecial::FloorLower; si.walk_trigger = true; si.one_shot = true; si.target_mode = 0; break;
+        case 19:          si.special = LineSpecial::FloorLower; si.walk_trigger = true; si.one_shot = true; si.target_mode = 1; break;
+        case 36:          si.special = LineSpecial::FloorLower; si.walk_trigger = true; si.one_shot = true; si.fast = true; si.target_mode = 2; break;
+        case 82:          si.special = LineSpecial::FloorLower; si.walk_trigger = true; si.target_mode = 0; break;
+        case 83:          si.special = LineSpecial::FloorLower; si.walk_trigger = true; si.target_mode = 1; break;
+        case 98:          si.special = LineSpecial::FloorLower; si.walk_trigger = true; si.fast = true; si.target_mode = 2; break;
+        case 60:          si.special = LineSpecial::FloorLower; si.target_mode = 0; break;
+        case 45:          si.special = LineSpecial::FloorLower; si.target_mode = 1; break;
+        case 70:          si.special = LineSpecial::FloorLower; si.fast = true; si.target_mode = 2; break;
+        case 23:          si.special = LineSpecial::FloorLower; si.one_shot = true; si.target_mode = 0; break;
+        case 102:         si.special = LineSpecial::FloorLower; si.one_shot = true; si.target_mode = 1; break;
+        case 71:          si.special = LineSpecial::FloorLower; si.one_shot = true; si.fast = true; si.target_mode = 2; break;
+
+        // Floor Raise (target_mode: 0=next higher, 1=lowest ceil, 2=lowest ceil-8, 3=+24, 4=+32, 5=+512, 6=shortest lower tex)
+        case 22: case 119: si.special = LineSpecial::FloorRaise; si.walk_trigger = true; si.one_shot = true; si.target_mode = 0; break;
+        case 5:            si.special = LineSpecial::FloorRaise; si.walk_trigger = true; si.one_shot = true; si.target_mode = 1; break;
+        case 56:           si.special = LineSpecial::FloorRaise; si.walk_trigger = true; si.one_shot = true; si.target_mode = 2; break;
+        case 59:           si.special = LineSpecial::FloorRaise; si.walk_trigger = true; si.one_shot = true; si.target_mode = 3; break;
+        case 58:           si.special = LineSpecial::FloorRaise; si.walk_trigger = true; si.one_shot = true; si.target_mode = 3; break;
+        case 30:           si.special = LineSpecial::FloorRaise; si.walk_trigger = true; si.one_shot = true; si.target_mode = 6; break;
+        case 95:           si.special = LineSpecial::FloorRaise; si.walk_trigger = true; si.target_mode = 0; break;
+        case 91:           si.special = LineSpecial::FloorRaise; si.walk_trigger = true; si.target_mode = 1; break;
+        case 94:           si.special = LineSpecial::FloorRaise; si.walk_trigger = true; si.target_mode = 2; break;
+        case 68: case 69:  si.special = LineSpecial::FloorRaise; si.target_mode = 0; break;
+        case 64:           si.special = LineSpecial::FloorRaise; si.target_mode = 1; break;
+        case 65:           si.special = LineSpecial::FloorRaise; si.target_mode = 2; break;
+        case 66:           si.special = LineSpecial::FloorRaise; si.target_mode = 3; break;
+        case 67:           si.special = LineSpecial::FloorRaise; si.target_mode = 4; break;
+        case 14:           si.special = LineSpecial::FloorRaise; si.one_shot = true; si.target_mode = 4; break;
+        case 18: case 20:  si.special = LineSpecial::FloorRaise; si.one_shot = true; si.target_mode = 0; break;
+        case 131:          si.special = LineSpecial::FloorRaise; si.one_shot = true; si.fast = true; si.target_mode = 0; break;
+        case 101:          si.special = LineSpecial::FloorRaise; si.one_shot = true; si.target_mode = 1; break;
+        case 15:           si.special = LineSpecial::FloorRaise; si.one_shot = true; si.target_mode = 3; break;
+        case 140:          si.special = LineSpecial::FloorRaise; si.one_shot = true; si.target_mode = 5; break;
+        case 24:           si.special = LineSpecial::FloorRaise; si.gun_trigger = true; si.one_shot = true; si.target_mode = 1; break;
+        case 47:           si.special = LineSpecial::FloorRaise; si.gun_trigger = true; si.one_shot = true; si.target_mode = 0; break;
+        case 9:            si.special = LineSpecial::Donut; si.one_shot = true; break;
+
+        // Ceilings (target_mode: 0=raise to highest adj, 1=lower to floor+8)
+        case 40: si.special = LineSpecial::CeilingMove; si.walk_trigger = true; si.one_shot = true; si.target_mode = 0; break;
+        case 44: si.special = LineSpecial::CeilingMove; si.walk_trigger = true; si.one_shot = true; si.target_mode = 1; break;
+
+        // Stairs (target_mode = step height)
+        case 7:   si.special = LineSpecial::StairsBuild; si.one_shot = true; si.target_mode = 8; break;
+        case 8:   si.special = LineSpecial::StairsBuild; si.walk_trigger = true; si.one_shot = true; si.target_mode = 8; break;
+        case 100: si.special = LineSpecial::StairsBuild; si.walk_trigger = true; si.one_shot = true; si.fast = true; si.target_mode = 16; break;
+        case 127: si.special = LineSpecial::StairsBuild; si.one_shot = true; si.fast = true; si.target_mode = 16; break;
+
+        // Crushers (target_mode: 1=slow, 2=fast)
+        case 49:  si.special = LineSpecial::CrusherStart; si.one_shot = true; si.target_mode = 1; break;
+        case 25:  si.special = LineSpecial::CrusherStart; si.walk_trigger = true; si.one_shot = true; si.target_mode = 1; break;
+        case 141: si.special = LineSpecial::CrusherStart; si.walk_trigger = true; si.one_shot = true; si.target_mode = 1; break;
+        case 73:  si.special = LineSpecial::CrusherStart; si.walk_trigger = true; si.target_mode = 1; break;
+        case 77:  si.special = LineSpecial::CrusherStart; si.walk_trigger = true; si.target_mode = 2; break;
+        case 74:  si.special = LineSpecial::CrusherStop;  si.walk_trigger = true; break;
+
+        // Lights
+        case 13:  si.special = LineSpecial::LightOn;      si.walk_trigger = true; si.one_shot = true; break;
+        case 35:  si.special = LineSpecial::LightOff;     si.walk_trigger = true; si.one_shot = true; break;
+        case 104: si.special = LineSpecial::LightDarkest; si.walk_trigger = true; si.one_shot = true; break;
+        case 138: si.special = LineSpecial::LightOn;      break;
+        case 139: si.special = LineSpecial::LightOff;     break;
+
+        // Teleporters (125/126 are monster-only)
+        case 97:  si.special = LineSpecial::Teleport; si.walk_trigger = true; break;
+        case 39:  si.special = LineSpecial::Teleport; si.walk_trigger = true; si.one_shot = true; break;
+        case 126: si.special = LineSpecial::Teleport; si.walk_trigger = true; si.monster_only = true; break;
+        case 125: si.special = LineSpecial::Teleport; si.walk_trigger = true; si.one_shot = true; si.monster_only = true; break;
+
+        default: break;
     }
+    return si;
 }
 
 SectorSpecial MapWadSectorSpecial(int raw) {
@@ -185,6 +301,8 @@ bool MapLoader::LoadFromWad(const WadArchive& wad, const std::string& requested_
             Sector s;
             s.floor_height = static_cast<double>(WadArchive::ReadI16(e));
             s.ceil_height = static_cast<double>(WadArchive::ReadI16(e + 2));
+            s.orig_floor = s.floor_height;
+            s.orig_ceil = s.ceil_height;
             s.base_floor = s.floor_height;
             s.base_ceil = s.ceil_height;
             s.floor_tex = WadArchive::ReadName8(e + 4);
@@ -230,7 +348,14 @@ bool MapLoader::LoadFromWad(const WadArchive& wad, const std::string& requested_
             SpecialInfo si = MapWadLineSpecial(ld.raw_special);
             ld.special = si.special;
             ld.walk_trigger = si.walk_trigger;
+            ld.gun_trigger = si.gun_trigger;
             ld.one_shot = si.one_shot;
+            ld.manual_door = si.manual_door;
+            ld.stay_open = si.stay_open;
+            ld.fast = si.fast;
+            ld.monster_only = si.monster_only;
+            ld.target_mode = si.target_mode;
+            ld.required_key = si.required_key;
             ld.tag = WadArchive::ReadU16(e + 8);
             uint16_t s0 = WadArchive::ReadU16(e + 10);
             uint16_t s1 = WadArchive::ReadU16(e + 12);
@@ -347,6 +472,8 @@ bool MapLoader::LoadFromWad(const WadArchive& wad, const std::string& requested_
             s.base_ceil = s.floor_height + 104.0;
         }
         s.door_open = (s.ceil_height > s.floor_height + 4.0);
+        // Keep doors that begin the map open from slamming shut on tic 1.
+        s.door_stay_open = s.door_open;
         s.door_target = s.ceil_height;
     };
 
@@ -366,6 +493,7 @@ bool MapLoader::LoadFromWad(const WadArchive& wad, const std::string& requested_
             }
         }
         s.lift_low = min_adj_floor;
+        s.lift_high = s.floor_height;
         s.lift_down = false;
         s.lift_timer = 0;
     };
@@ -374,8 +502,9 @@ bool MapLoader::LoadFromWad(const WadArchive& wad, const std::string& requested_
         if (ld.special == LineSpecial::DoorNormal ||
             ld.special == LineSpecial::DoorYellowKey ||
             ld.special == LineSpecial::DoorBlueKey ||
-            ld.special == LineSpecial::DoorRedKey) {
-            if (ld.tag == 0 && ld.back_side >= 0 &&
+            ld.special == LineSpecial::DoorRedKey ||
+            ld.special == LineSpecial::DoorClose) {
+            if ((ld.manual_door || ld.tag == 0) && ld.back_side >= 0 &&
                 static_cast<size_t>(ld.back_side) < map.sidedefs.size()) {
                 init_door_sector(map.sidedefs[ld.back_side].sector);
             } else if (ld.tag > 0) {
@@ -385,7 +514,8 @@ bool MapLoader::LoadFromWad(const WadArchive& wad, const std::string& requested_
                     }
                 }
             }
-        } else if (ld.special == LineSpecial::LiftLower && ld.tag > 0) {
+        } else if ((ld.special == LineSpecial::LiftLower ||
+                    ld.special == LineSpecial::LiftPerpetual) && ld.tag > 0) {
             for (size_t si = 0; si < map.sectors.size(); ++si) {
                 if (map.sectors[si].tag == ld.tag) {
                     init_lift_sector(static_cast<int>(si));

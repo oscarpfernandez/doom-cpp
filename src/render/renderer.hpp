@@ -33,6 +33,7 @@ struct RenderSprite {
     int light_level = 200;
     bool fullbright = false;
     bool hit_flash = false;
+    bool fuzzy = false;
 };
 
 // Clean-room 2.5D BSP software renderer inspired by id-Software/DOOM's r_*.c modules.

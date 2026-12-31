@@ -15,7 +15,8 @@ enum class WeaponType : int {
     Plasma = 5,
     BFG = 6,
     Chainsaw = 7,
-    Count = 8,
+    SuperShotgun = 8,
+    Count = 9,
 };
 
 enum class EntityKind : uint8_t {
@@ -37,27 +38,49 @@ enum class EnemyArchetype : uint8_t {
     LostSoul,         // flying skull
     Cyberdemon,       // rocket-launching boss
     SpiderMastermind, // chaingun boss
+    HellKnight,       // DOOM II weaker green-plasma Baron
+    Arachnotron,      // DOOM II baby spider plasma
+    Mancubus,         // DOOM II twin fireball tank
+    Revenant,         // DOOM II fast missile skeleton
+    PainElemental,    // DOOM II flying Lost Soul spawner
+    ArchVile,         // DOOM II flame-blast sorcerer
+    WolfSS,           // DOOM II secret-level trooper
+    CommanderKeen,    // DOOM II MAP32 hanging trigger
+    RomeroHead,       // DOOM II MAP30 Icon of Sin target
 };
 
 enum class PickupKind : uint8_t {
     None = 0,
-    Stimpack,       // +15 HP
-    Medikit,        // +30 HP
+    Stimpack,       // +15 HP (classic +10)
+    Medikit,        // +30 HP (classic +25)
     Soulsphere,     // +100 HP (up to 200)
-    AmmoClip,       // +12 bullets
-    Shells,         // +8 shells
+    HealthBonus,    // +1 HP (up to 200)
+    ArmorBonus,     // +1 armor (up to 200)
+    AmmoClip,       // +10 bullets
+    AmmoBox,        // +50 bullets
+    Shells,         // +4 shells
+    ShellBox,       // +20 shells
     Rocket,         // +1 rocket
     RocketBox,      // +5 rockets
     Cell,           // +20 cells
     CellPack,       // +100 cells
     Backpack,       // doubles max ammo + gives ammo
-    Armor,          // +100 armor
+    Armor,          // green armor (100, 1/3 absorb)
+    BlueArmor,      // blue combat armor (200, 1/2 absorb)
     Shotgun,        // weapon + 8 shells
+    SuperShotgun,   // DOOM II double-barrel + 8 shells
     Chaingun,       // weapon + 20 bullets
     RocketLauncher, // weapon + 2 rockets
     PlasmaRifle,    // weapon + 40 cells
     BFG,            // weapon + 40 cells
     Chainsaw,       // melee weapon
+    Megasphere,     // 200 HP + 200 blue armor
+    Invulnerability,// 30s invulnerability
+    Berserk,        // 100 HP + 10x fist damage
+    Invisibility,   // 60s partial invisibility
+    RadSuit,        // 60s toxic floor protection
+    ComputerMap,    // reveals full automap
+    LightAmp,       // 120s fullbright lighting
     YellowKey,      // yellow keycard
     BlueKey,        // blue keycard
     RedKey,         // red keycard
@@ -94,8 +117,19 @@ struct Entity {
     bool solid = false;
     bool from_player = false;
     bool alerted = false;
+    uint32_t id = 0;         // stable entity ID (for infighting & projectiles)
+    uint32_t owner_id = 0;   // shooter entity ID
+    uint32_t target_id = 0;  // 0 = target player, >0 = infight enemy ID
+    bool homing = false;     // Revenant homing missile
+    bool is_bfg_ball = false;// BFG cone tracers on impact
+    bool is_boss_cube = false; // Icon of Sin spawn cube
+    double bfg_yaw = 0.0;
+    double target_x = 0.0;
+    double target_y = 0.0;
+    double target_z = 0.0;
     bool fullbright = false;
     bool rotatable = false;
+    bool fuzzy = false; // partial invisibility / Spectre fuzz
     bool center_vertically = false;
     int attack_cooldown = 0;
     int pain_tics = 0;
@@ -140,7 +174,7 @@ struct PlayerState {
     int max_armor = 200;
 
     WeaponType weapon = WeaponType::Pistol;
-    std::array<bool, 8> has_weapon = {true, true, false, false, false, false, false, false}; // Fist, Pistol
+    std::array<bool, 9> has_weapon = {true, true, false, false, false, false, false, false, false}; // Fist, Pistol
     int bullets = 50;
     int shells = 0;
     int rockets = 0;
@@ -165,7 +199,13 @@ struct PlayerState {
     bool has_red_key = false;
     bool god_mode = false;
     bool noclip = false;
-    int damage_cooldown = 0; // lava floor tick timer
+    bool has_berserk = false;
+    int armor_class = 1;      // 1 = green (1/3 absorb), 2 = blue (1/2 absorb)
+    int invuln_tics = 0;      // Invulnerability powerup timer
+    int invis_tics = 0;       // Partial Invisibility timer
+    int radsuit_tics = 0;     // Radiation Suit timer
+    int lightamp_tics = 0;    // Light Amp Visor timer
+    int damage_cooldown = 0;  // lava floor tick timer
     float damage_flash = 0.0f;
     float pickup_flash = 0.0f;
     // Authentic DOOM status bar mugshot state

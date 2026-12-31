@@ -249,6 +249,12 @@ bool SdlPlatform::PollInput(InputState& out, bool& out_quit, bool is_playing,
                     case SDLK_r:
                         out.restart_pressed = true;
                         break;
+                    case SDLK_F5:
+                        out.save_pressed = true;
+                        break;
+                    case SDLK_F9:
+                        out.load_pressed = true;
+                        break;
                     case SDLK_m:
                         mixer.SetMuted(!mixer.IsMuted());
                         break;

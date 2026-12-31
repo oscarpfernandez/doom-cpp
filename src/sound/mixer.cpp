@@ -75,6 +75,7 @@ void SoundMixer::GenerateProceduralSfx() {
     set(SfxId::PowerUp,         SynthToneBurst(260, 420.0, 1240.0,0.08, 1.0, 0.65));
     set(SfxId::PlayerDeath,     SynthToneBurst(680, 260.0, 62.0,  0.35, 1.1, 0.92));
     set(SfxId::PlayerDeathHigh, SynthToneBurst(620, 480.0, 95.0,  0.40, 1.0, 0.95));
+    set(SfxId::SuperShotgun,    SynthToneBurst(460, 180.0, 36.0,  0.90, 1.5, 0.98));
 }
 
 void SoundMixer::LoadWadSfx(const WadArchive& wad) {
@@ -105,6 +106,7 @@ void SoundMixer::LoadWadSfx(const WadArchive& wad) {
         {SfxId::PowerUp,         "DSGETPOW"},
         {SfxId::PlayerDeath,     "DSPLDETH"},
         {SfxId::PlayerDeathHigh, "DSPDIEHI"},
+        {SfxId::SuperShotgun,    "DSDSHTGN"},
     };
 
     std::lock_guard<std::mutex> lock(mutex_);
