@@ -25,18 +25,22 @@ struct SkillParams {
 
 inline SkillParams GetSkillParams(int skill) {
     int s = std::clamp(skill, 1, 5);
+    // Authentic vanilla id-Software/DOOM parity:
+    // Skills 1..4 share normal monster speed, projectile speed, and attack cadence.
+    // Difficulty scales via thing placements (easy/medium/hard), plus ITYTD's 0.5x
+    // damage & 2x ammo. Only Nightmare! enables fast monsters and respawning.
     switch (s) {
         case 1:
-            return {"I'M TOO YOUNG TO DIE", "ITYTD", 0x0001, 0.50, 2.0, 0.78, 0.85, 1.35, 16, false, false, 0, false};
+            return {"I'M TOO YOUNG TO DIE", "ITYTD", 0x0001, 0.50, 2.0, 1.00, 1.00, 1.00, 20, false, false, 0, false};
         case 2:
-            return {"HEY, NOT TOO ROUGH", "HNTR", 0x0001, 1.00, 1.0, 0.88, 0.92, 1.15, 12, false, false, 0, false};
+            return {"HEY, NOT TOO ROUGH", "HNTR", 0x0001, 1.00, 1.0, 1.00, 1.00, 1.00, 18, false, false, 0, false};
         case 3:
-            return {"HURT ME PLENTY", "HMP", 0x0002, 1.00, 1.0, 1.00, 1.00, 1.00, 9, false, false, 0, false};
+            return {"HURT ME PLENTY", "HMP", 0x0002, 1.00, 1.0, 1.00, 1.00, 1.00, 16, false, false, 0, false};
         case 4:
-            return {"ULTRA-VIOLENCE", "UV", 0x0004, 1.00, 1.0, 1.22, 1.18, 0.78, 5, false, false, 0, false};
+            return {"ULTRA-VIOLENCE", "UV", 0x0004, 1.00, 1.0, 1.00, 1.00, 1.00, 14, false, false, 0, false};
         case 5:
         default:
-            return {"NIGHTMARE!", "NIGHTMARE!", 0x0004, 1.00, 2.0, 1.65, 1.55, 0.50, 0, true, true, 420, true};
+            return {"NIGHTMARE!", "NIGHTMARE!", 0x0004, 1.00, 2.0, 1.45, 1.45, 0.55, 4, true, true, 420, true};
     }
 }
 
@@ -49,7 +53,7 @@ struct EngineConfig {
     bool mute_audio = false;
     bool start_in_game = false; // skip title screen if true
     bool show_fps = true;
-    bool show_crosshair = true;
+    bool show_crosshair = false;
     bool always_run = true;
     float sfx_volume = 0.8f;        // 0.0 .. 1.0
     float music_volume = 0.5f;      // 0.0 .. 1.0

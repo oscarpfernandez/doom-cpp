@@ -16,6 +16,8 @@ enum class GameMode : uint8_t {
     Settings,
     SaveGame,
     LoadGame,
+    Exiting,
+    Wiping,
     GameOver,
     LevelClear,
 };
