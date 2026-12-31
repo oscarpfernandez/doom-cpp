@@ -201,6 +201,7 @@ void GameEngine::RestartLevel() {
     total_items_ = 0;
     items_collected_ = 0;
     level_start_tic_ = tick_count_;
+    level_end_tic_ = -1;
     automap_open_ = false;
     has_comp_map_ = false;
     exit_delay_tics_ = 0;
@@ -262,6 +263,7 @@ void GameEngine::ReturnToMainMenu() {
     message_.clear();
     message_timer_ = 0;
     mode_ = GameMode::Title;
+    level_end_tic_ = -1;
     exit_delay_tics_ = 0;
     wipe_capture_pending_ = false;
     wipe_src_.clear();
@@ -2904,6 +2906,7 @@ void GameEngine::StartExitSequence(bool switch_pause) {
     if (mode_ == GameMode::Exiting || mode_ == GameMode::Wiping || mode_ == GameMode::LevelClear) {
         return;
     }
+    if (level_end_tic_ < 0) level_end_tic_ = tick_count_;
     automap_open_ = false;
     player_.vx = player_.vy = player_.vz = 0.0;
     mixer_.Play(SfxId::ExitSwitch, 0.95f);
@@ -4675,7 +4678,8 @@ void GameEngine::Render(Framebuffer& fb, int fps) {
     stats.total_kills = total_enemies_;
     stats.items = items_collected_;
     stats.total_items = total_items_;
-    stats.seconds = std::max(0, (tick_count_ - level_start_tic_) / kTicRate);
+    int end_tic = (level_end_tic_ >= 0) ? level_end_tic_ : tick_count_;
+    stats.seconds = std::max(0, (end_tic - level_start_tic_) / kTicRate);
     stats.next_map = NextMapName();
 
     GameMode overlay_mode = (mode_ == GameMode::Wiping) ? GameMode::LevelClear : mode_;

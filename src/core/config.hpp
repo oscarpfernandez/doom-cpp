@@ -53,7 +53,7 @@ struct EngineConfig {
     bool mute_audio = false;
     bool start_in_game = false; // skip title screen if true
     bool show_fps = true;
-    bool show_crosshair = true;
+    bool show_crosshair = false;
     bool always_run = true;
     float sfx_volume = 0.8f;        // 0.0 .. 1.0
     float music_volume = 0.5f;      // 0.0 .. 1.0

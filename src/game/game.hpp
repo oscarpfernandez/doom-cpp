@@ -209,6 +209,7 @@ private:
     int total_items_ = 0;
     int items_collected_ = 0;
     int level_start_tic_ = 0;
+    int level_end_tic_ = -1;
     bool carry_over_player_ = false;
 
     GameMode mode_ = GameMode::Title;
