@@ -14,7 +14,8 @@ public:
                        const PlayerState& player,
                        const std::vector<Entity>& entities,
                        bool reveal_all = true,
-                       int view_height = kViewHeight);
+                       int view_height = kViewHeight,
+                       bool comp_map = false);
 };
 
 } // namespace doom

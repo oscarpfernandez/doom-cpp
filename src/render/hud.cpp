@@ -256,6 +256,19 @@ void HudRenderer::DrawWeapon(Framebuffer& fb, const PlayerState& player, int tic
                                                          : "SHTGA0";
                 if (flash) flash_lump = (player.muzzle_flash > 2) ? "SHTFA0" : "SHTFB0";
                 break;
+            case WeaponType::SuperShotgun: {
+                int cd = player.weapon_cooldown;
+                gun_lump = (cd > 44) ? "SHT2B0"
+                         : (cd > 36) ? "SHT2C0"
+                         : (cd > 28) ? "SHT2D0"
+                         : (cd > 22) ? "SHT2E0"
+                         : (cd > 16) ? "SHT2F0"
+                         : (cd > 10) ? "SHT2G0"
+                         : (cd > 4)  ? "SHT2H0"
+                                     : "SHT2A0";
+                if (flash) flash_lump = (player.muzzle_flash > 3) ? "SHT2I0" : "SHT2J0";
+                break;
+            }
             case WeaponType::Chaingun:
                 gun_lump = (player.weapon_cooldown > 1) ? "CHGGB0" : "CHGGA0";
                 if (flash) flash_lump = ((tick_count / 2) % 2 == 0) ? "CHGFA0" : "CHGFB0";
@@ -401,15 +414,16 @@ void HudRenderer::DrawFace(Framebuffer& fb, int x, int y, const PlayerState& pla
     fb.FillRect(x + 6, y + 7, 14, 14, skin);
     fb.FillRect(x + 8, y + 21, 10, 4, PackRGBA(175, 130, 102));
 
-    // Eyes glancing left/right every ~1.5s, or glowing gold in God Mode
+    // Eyes glancing left/right every ~1.5s, or glowing gold in God Mode / Invulnerability
     int glance = ((tick_count / 45) % 3) - 1;
+    bool golden_eyes = player.god_mode || player.invuln_tics > 0;
     if (player.face_pain_tics > 0 && player.face_pain_dir != 0) {
         glance = (player.face_pain_dir < 0) ? -1 : 1;
-    } else if (player.god_mode || player.face_ouch_tics > 0 || player.face_evil_tics > 0 ||
+    } else if (golden_eyes || player.face_ouch_tics > 0 || player.face_evil_tics > 0 ||
                player.face_attack_tics >= 70) {
         glance = 0;
     }
-    if (player.god_mode && player.health > 0) {
+    if (golden_eyes && player.health > 0) {
         fb.FillRect(x + 8, y + 11, 4, 3, PackRGBA(255, 232, 80));
         fb.FillRect(x + 14, y + 11, 4, 3, PackRGBA(255, 232, 80));
     } else {
@@ -423,7 +437,7 @@ void HudRenderer::DrawFace(Framebuffer& fb, int x, int y, const PlayerState& pla
     // Mouth expression mirroring classic DOOM mugshot priorities
     if (player.health <= 0) {
         fb.FillRect(x + 10, y + 17, 6, 3, PackRGBA(60, 15, 15));
-    } else if (player.god_mode) {
+    } else if (player.god_mode || player.invuln_tics > 0) {
         fb.FillRect(x + 10, y + 18, 6, 1, PackRGBA(120, 68, 56));
     } else if (player.face_ouch_tics > 0) {
         fb.FillRect(x + 10, y + 16, 6, 4, PackRGBA(55, 18, 18));
@@ -478,7 +492,8 @@ void HudRenderer::DrawStatusBar(Framebuffer& fb, const PlayerState& player, int 
         switch (player.weapon) {
             case WeaponType::Pistol:
             case WeaponType::Chaingun:       return {player.bullets, "BULL"};
-            case WeaponType::Shotgun:        return {player.shells,  "SHEL"};
+            case WeaponType::Shotgun:
+            case WeaponType::SuperShotgun:   return {player.shells,  "SHEL"};
             case WeaponType::RocketLauncher: return {player.rockets, "ROKT"};
             case WeaponType::Plasma:
             case WeaponType::BFG:            return {player.cells,   "CELL"};
@@ -599,7 +614,7 @@ void HudRenderer::DrawStatusBar(Framebuffer& fb, const PlayerState& player, int 
         if (player.weapon != WeaponType::Fist && player.weapon != WeaponType::Chainsaw) {
             int ammo = (player.weapon == WeaponType::Pistol || player.weapon == WeaponType::Chaingun)
                            ? player.bullets
-                     : (player.weapon == WeaponType::Shotgun)
+                     : (player.weapon == WeaponType::Shotgun || player.weapon == WeaponType::SuperShotgun)
                            ? player.shells
                      : (player.weapon == WeaponType::RocketLauncher)
                            ? player.rockets
@@ -620,8 +635,10 @@ void HudRenderer::DrawStatusBar(Framebuffer& fb, const PlayerState& player, int 
             const int sx_pos[6] = {hx + 83, hx + 91, hx + 99, hx + 83, hx + 91, hx + 99};
             const int sy_pos[6] = {hy + 3,  hy + 3,  hy + 3,  hy + 9,  hy + 9,  hy + 9};
             for (int i = 0; i < 6; ++i) {
-                bool owned = player.has_weapon[i + 1];
-                bool active = (static_cast<int>(player.weapon) == i + 1);
+                bool owned = player.has_weapon[i + 1] ||
+                             (i == 1 && player.has_weapon[static_cast<int>(WeaponType::SuperShotgun)]);
+                bool active = (static_cast<int>(player.weapon) == i + 1) ||
+                              (i == 1 && player.weapon == WeaponType::SuperShotgun);
                 uint32_t col = active ? PackRGBA(255, 245, 95)
                              : owned  ? PackRGBA(235, 195, 65)
                                       : PackRGBA(112, 110, 106);
@@ -697,7 +714,7 @@ void HudRenderer::DrawStatusBar(Framebuffer& fb, const PlayerState& player, int 
         std::string face_key;
         if (player.health <= 0) {
             face_key = "STFDEAD0";
-        } else if (player.god_mode) {
+        } else if (player.god_mode || player.invuln_tics > 0) {
             face_key = "STFGOD0";
         } else {
             int hp = Clamp(player.health, 0, 100);
@@ -748,7 +765,8 @@ void HudRenderer::DrawOverlays(Framebuffer& fb, const PlayerState& player, GameM
                                bool automap_open,
                                const DoomAssets* assets,
                                const IntermissionStats* stats,
-                               const EngineConfig* config) {
+                               const EngineConfig* config,
+                               const SaveSlotInfo* save_slots) {
     const int vh = config ? GetHudViewHeight(config->hud_size) : kViewHeight;
     const int hud_top = (config && config->hud_size == 3)
                             ? (kScreenHeight - kClassicHudHeight)
@@ -792,7 +810,7 @@ void HudRenderer::DrawOverlays(Framebuffer& fb, const PlayerState& player, GameM
         if (assets) {
             if (const Image* titlepic = assets->FindGraphic("TITLEPIC")) {
                 fb.DrawPatch(0, 0, titlepic->pixels.data(), titlepic->width, titlepic->height);
-                fb.FillRectBlend(0, 92, kScreenWidth, 62, 0, 0, 0, 0.45f);
+                fb.FillRectBlend(0, 86, kScreenWidth, 72, 0, 0, 0, 0.45f);
             } else {
                 fb.FillRectBlend(0, 0, kScreenWidth, kScreenHeight, 12, 4, 4, 0.52f);
                 fb.DrawTextCentered(28, "MOOD DOOM", PackRGBA(255, 55, 35), 4);
@@ -809,12 +827,12 @@ void HudRenderer::DrawOverlays(Framebuffer& fb, const PlayerState& player, GameM
         EngineConfig fallback{};
         const EngineConfig& c = config ? *config : fallback;
         const std::string skill_item = GetSkillParams(c.skill).name;
-        const std::string items[4] = {"START GAME", skill_item, "SETTINGS", "QUIT"};
-        for (int i = 0; i < 4; ++i) {
+        const std::string items[5] = {"START GAME", "LOAD GAME", skill_item, "SETTINGS", "QUIT"};
+        for (int i = 0; i < 5; ++i) {
             bool sel = (i == menu_selection);
-            int y = 98 + i * 14;
+            int y = 92 + i * 13;
             std::string label;
-            if (i == 1) {
+            if (i == 2) {
                 label = sel ? ("< SKILL: " + items[i] + " >") : ("SKILL: " + items[i]);
             } else {
                 label = sel ? ("> " + items[i] + " <") : items[i];
@@ -832,14 +850,59 @@ void HudRenderer::DrawOverlays(Framebuffer& fb, const PlayerState& player, GameM
 
     if (mode == GameMode::Paused) {
         fb.FillRectBlend(0, 0, kScreenWidth, vh, 0, 0, 0, 0.58f);
-        fb.DrawTextCentered(24, "PAUSED", PackRGBA(255, 225, 65), 3);
-        const char* items[] = {"RESUME", "SETTINGS", "RESTART", "MAIN MENU", "QUIT"};
-        for (int i = 0; i < 5; ++i) {
+        fb.DrawTextCentered(16, "PAUSED", PackRGBA(255, 225, 65), 3);
+        const char* items[7] = {"RESUME", "SAVE GAME", "LOAD GAME", "SETTINGS",
+                                "RESTART", "MAIN MENU", "QUIT"};
+        for (int i = 0; i < 7; ++i) {
             bool sel = (i == menu_selection);
+            int y = 50 + i * 15;
             std::string label = sel ? ("> " + std::string(items[i]) + " <") : items[i];
-            fb.DrawTextCentered(60 + i * 18, label,
-                                sel ? PackRGBA(255, 240, 80) : PackRGBA(210, 210, 215), 2);
+            if (sel) {
+                int w = Framebuffer::TextWidth(label, 1) + 14;
+                fb.FillRectBlend((kScreenWidth - w) / 2, y - 2, w, 11, 120, 32, 24, 0.55f);
+                fb.DrawRectOutline((kScreenWidth - w) / 2, y - 2, w, 11, PackRGBA(255, 220, 70));
+            }
+            fb.DrawTextCentered(y, label,
+                                sel ? PackRGBA(255, 240, 80) : PackRGBA(210, 210, 215), 1);
         }
+        return;
+    }
+
+    if (mode == GameMode::SaveGame || mode == GameMode::LoadGame) {
+        bool is_save = (mode == GameMode::SaveGame);
+        fb.FillRectBlend(0, 0, kScreenWidth, kScreenHeight, 8, 8, 12, 0.84f);
+        fb.DrawTextCentered(16, is_save ? "SAVE GAME" : "LOAD GAME",
+                            PackRGBA(255, 220, 65), 2);
+        for (int i = 0; i < kSaveSlotCount; ++i) {
+            bool sel = (i == menu_selection);
+            int y = 44 + i * 16;
+            bool exists = save_slots && save_slots[i].exists;
+            std::string txt = "SLOT " + std::to_string(i + 1) + ": " +
+                              (exists ? save_slots[i].label : std::string("EMPTY"));
+            if (sel) {
+                fb.FillRectBlend(24, y - 2, kScreenWidth - 48, 12, 120, 32, 24, 0.62f);
+                fb.DrawRectOutline(24, y - 2, kScreenWidth - 48, 12, PackRGBA(255, 220, 70));
+            } else {
+                fb.FillRectBlend(24, y - 2, kScreenWidth - 48, 12, 24, 24, 30, 0.55f);
+                fb.DrawRectOutline(24, y - 2, kScreenWidth - 48, 12, PackRGBA(72, 72, 82));
+            }
+            uint32_t col = sel ? PackRGBA(255, 240, 85)
+                         : exists ? PackRGBA(215, 235, 215)
+                                  : PackRGBA(135, 135, 145);
+            fb.DrawText(32, y, txt, col, 1);
+        }
+        int back_y = 44 + kSaveSlotCount * 16 + 4;
+        bool back_sel = (menu_selection == kSaveSlotCount);
+        if (back_sel) {
+            int w = 68;
+            fb.FillRectBlend((kScreenWidth - w) / 2, back_y - 2, w, 11, 120, 32, 24, 0.62f);
+            fb.DrawRectOutline((kScreenWidth - w) / 2, back_y - 2, w, 11, PackRGBA(255, 220, 70));
+        }
+        fb.DrawTextCentered(back_y, back_sel ? "> BACK <" : "BACK",
+                            back_sel ? PackRGBA(255, 240, 85) : PackRGBA(210, 210, 215), 1);
+        fb.DrawTextCentered(166, is_save ? "ENTER: SAVE TO SLOT   ESC: BACK"
+                                         : "ENTER: LOAD SLOT   ESC: BACK",
+                            PackRGBA(190, 190, 200), 1);
         return;
     }
 

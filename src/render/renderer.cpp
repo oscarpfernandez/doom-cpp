@@ -353,6 +353,9 @@ void SoftwareRenderer::AddLineSeg(const Seg& seg) {
     }
 
     double u_off = side_def ? side_def->offset_x : 0.0;
+    if (line_def && line_def->raw_special == 48) {
+        u_off += static_cast<double>(cam_.tick_count); // Classic DOOM left-scrolling wall
+    }
     double v_off = side_def ? side_def->offset_y : 0.0;
     int light = Clamp(front.light_level + cam_.extra_light, 0, 255);
 
@@ -710,8 +713,19 @@ void SoftwareRenderer::DrawLayered(const std::vector<RenderSprite>& sprites) {
                     uint8_t a = static_cast<uint8_t>(sample >> 24);
                     if (a == 0) continue;
                     ps.drew_any = true;
-                    BlendPixel(pixels[y * fb_w + x], sample, a, ps.light, ps.depth,
-                               ps.spr->fullbright, ps.spr->hit_flash);
+                    if (ps.spr->fuzzy) {
+                        // Classic DOOM Spectre partial invisibility shimmer
+                        uint8_t shimmer = static_cast<uint8_t>(60 + ((x * 37 + y * 17 + cam_.tick_count * 13) & 63));
+                        uint32_t dark = PackRGBA(
+                            static_cast<uint8_t>(((sample >> 16) & 0xFF) / 4),
+                            static_cast<uint8_t>(((sample >> 8) & 0xFF) / 4),
+                            static_cast<uint8_t>((sample & 0xFF) / 4));
+                        BlendPixel(pixels[y * fb_w + x], dark, shimmer, 255, ps.depth,
+                                   true, ps.spr->hit_flash);
+                    } else {
+                        BlendPixel(pixels[y * fb_w + x], sample, a, ps.light, ps.depth,
+                                   ps.spr->fullbright, ps.spr->hit_flash);
+                    }
                 }
             }
         }

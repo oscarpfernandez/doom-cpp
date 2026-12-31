@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 
@@ -21,6 +23,54 @@ namespace {
 uint32_t GameRng(uint32_t& state) {
     state = state * 1664525u + 1013904223u;
     return state;
+}
+
+bool SwapSwitchTex(MapData& map, const Linedef& ld, char from, char to) {
+    if (ld.front_side < 0 || static_cast<size_t>(ld.front_side) >= map.sidedefs.size()) {
+        return false;
+    }
+    bool changed = false;
+    auto swap_one = [&](std::string& tex) {
+        if (tex.size() >= 3 && tex[0] == 'S' && tex[1] == 'W' && tex[2] == from) {
+            tex[2] = to;
+            changed = true;
+        }
+    };
+    Sidedef& sd = map.sidedefs[ld.front_side];
+    swap_one(sd.mid_tex);
+    swap_one(sd.upper_tex);
+    swap_one(sd.lower_tex);
+    return changed;
+}
+
+int LinedefRequiredKey(const Linedef& ld) {
+    if (ld.required_key > 0) return ld.required_key;
+    if (ld.special == LineSpecial::DoorBlueKey) return 1;
+    if (ld.special == LineSpecial::DoorYellowKey) return 2;
+    if (ld.special == LineSpecial::DoorRedKey) return 3;
+    return 0;
+}
+
+bool IsDoorSpecial(LineSpecial sp) {
+    return sp == LineSpecial::DoorNormal ||
+           sp == LineSpecial::DoorBlueKey ||
+           sp == LineSpecial::DoorYellowKey ||
+           sp == LineSpecial::DoorRedKey;
+}
+
+bool RaySegmentIntersectT(const Vec2& origin, const Vec2& dir,
+                          const Vec2& a, const Vec2& b, double& out_t) {
+    Vec2 s = b - a;
+    double rxs = dir.Cross(s);
+    if (std::abs(rxs) < 1e-9) return false;
+    Vec2 qp = a - origin;
+    double t = qp.Cross(s) / rxs;
+    double u = qp.Cross(dir) / rxs;
+    if (t >= 0.0 && u >= -0.001 && u <= 1.001) {
+        out_t = t;
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -101,23 +151,36 @@ void GameEngine::RequestWeaponSwitch(WeaponType target) {
 }
 
 void GameEngine::RestartLevel() {
-    // Reset dynamic sectors
+    // Reset dynamic sectors and one-shot triggers cleanly
     for (auto& s : map_.sectors) {
+        s.floor_height = s.orig_floor;
+        s.ceil_height = s.orig_ceil;
         s.light_level = s.base_light;
+        s.floor_moving = false;
+        s.ceil_moving = false;
+        s.crusher_active = false;
+        s.crusher_down = true;
+        s.base_floor = s.orig_floor;
         if (s.is_door) {
-            s.ceil_height = s.floor_height;
-            s.door_open = false;
-            s.door_target = s.floor_height;
+            s.door_open = (s.orig_ceil > s.orig_floor + 4.0);
+            s.door_stay_open = s.door_open;
+            s.door_target = s.orig_ceil;
             s.door_timer = 0;
+            s.door_speed = 4.0;
         }
         if (s.is_lift) {
-            s.floor_height = s.base_floor;
+            s.lift_high = s.orig_floor;
             s.lift_down = false;
+            s.lift_perpetual = false;
             s.lift_timer = 0;
+            s.lift_speed = 4.0;
         }
     }
     for (auto& ld : map_.linedefs) {
         ld.seen = false;
+        ld.triggered = false;
+        ld.switch_reset_tics = 0;
+        SwapSwitchTex(map_, ld, '2', '1');
     }
 
     if (!carry_over_player_) {
@@ -138,6 +201,13 @@ void GameEngine::RestartLevel() {
     items_collected_ = 0;
     level_start_tic_ = tick_count_;
     automap_open_ = false;
+    has_comp_map_ = false;
+    next_entity_id_ = 1;
+    has_boss_shooter_ = false;
+    boss_targets_.clear();
+    boss_cube_timer_ = 105;
+    boss_target_idx_ = 0;
+    boss_deaths_fired_.fill(false);
     menu_selection_ = 0;
     message_.clear();
     message_timer_ = 0;
@@ -291,15 +361,16 @@ void GameEngine::SpawnEntitiesFromMap() {
                 break;
             }
             case 3002: // Pinky Demon
-            case 58:   // Spectre
+            case 58:   // Spectre (partial invisibility fuzz)
             {
                 Entity e;
                 e.kind = EntityKind::Enemy;
                 e.archetype = EnemyArchetype::Demon;
                 e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
                 e.radius = 22.0; e.height = 56.0;
-                e.hp = e.max_hp = 120;
+                e.hp = e.max_hp = 150;
                 e.solid = true; e.scale = 1.05;
+                e.fuzzy = (t.type == 58);
                 e.sprite_prefix = "SARG";
                 e.sprite_frame = 'A';
                 e.rotatable = !map_.is_procedural;
@@ -344,19 +415,138 @@ void GameEngine::SpawnEntitiesFromMap() {
                 break;
             }
             case 3003: // Baron of Hell
-            case 69:   // Hell Knight
             {
                 Entity e;
                 e.kind = EntityKind::Enemy;
                 e.archetype = EnemyArchetype::Baron;
                 e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
                 e.radius = 24.0; e.height = 68.0;
-                e.hp = e.max_hp = 240;
+                e.hp = e.max_hp = 1000;
                 e.solid = true; e.scale = 1.15;
                 e.sprite_prefix = "BOSS";
                 e.sprite_frame = 'A';
                 e.rotatable = !map_.is_procedural;
                 e.sprite = pick_spr("BOSSA1", "BARON");
+                entities_.push_back(e);
+                ++total_enemies_;
+                break;
+            }
+            case 69: // Hell Knight (DOOM II)
+            {
+                Entity e;
+                e.kind = EntityKind::Enemy;
+                e.archetype = EnemyArchetype::HellKnight;
+                e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
+                e.radius = 24.0; e.height = 64.0;
+                e.hp = e.max_hp = 500;
+                e.solid = true; e.scale = 1.1;
+                e.sprite_prefix = (!map_.is_procedural && assets_.FindSprite("BOS2A1C1")) ? "BOS2" : "BOSS";
+                e.sprite_frame = 'A';
+                e.rotatable = !map_.is_procedural;
+                e.sprite = pick_spr("BOS2A1C1", "BARON");
+                entities_.push_back(e);
+                ++total_enemies_;
+                break;
+            }
+            case 68: // Arachnotron (DOOM II)
+            {
+                Entity e;
+                e.kind = EntityKind::Enemy;
+                e.archetype = EnemyArchetype::Arachnotron;
+                e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
+                e.radius = 32.0; e.height = 64.0;
+                e.hp = e.max_hp = 500;
+                e.solid = true; e.scale = 1.0;
+                e.sprite_prefix = "BSPI";
+                e.sprite_frame = 'A';
+                e.rotatable = !map_.is_procedural;
+                e.sprite = pick_spr("BSPIA1D1", "BARON");
+                entities_.push_back(e);
+                ++total_enemies_;
+                break;
+            }
+            case 67: // Mancubus (DOOM II)
+            {
+                Entity e;
+                e.kind = EntityKind::Enemy;
+                e.archetype = EnemyArchetype::Mancubus;
+                e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
+                e.radius = 30.0; e.height = 64.0;
+                e.hp = e.max_hp = 600;
+                e.solid = true; e.scale = 1.05;
+                e.sprite_prefix = "FATT";
+                e.sprite_frame = 'A';
+                e.rotatable = !map_.is_procedural;
+                e.sprite = pick_spr("FATTA1", "BARON");
+                entities_.push_back(e);
+                ++total_enemies_;
+                break;
+            }
+            case 66: // Revenant (DOOM II)
+            {
+                Entity e;
+                e.kind = EntityKind::Enemy;
+                e.archetype = EnemyArchetype::Revenant;
+                e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
+                e.radius = 20.0; e.height = 56.0;
+                e.hp = e.max_hp = 300;
+                e.solid = true; e.scale = 1.0;
+                e.sprite_prefix = "SKEL";
+                e.sprite_frame = 'A';
+                e.rotatable = !map_.is_procedural;
+                e.sprite = pick_spr("SKELA1D1", "IMP");
+                entities_.push_back(e);
+                ++total_enemies_;
+                break;
+            }
+            case 71: // Pain Elemental (DOOM II)
+            {
+                Entity e;
+                e.kind = EntityKind::Enemy;
+                e.archetype = EnemyArchetype::PainElemental;
+                e.x = t.x; e.y = t.y; e.z = fz + 24.0; e.yaw = t.angle;
+                e.radius = 26.0; e.height = 56.0;
+                e.hp = e.max_hp = 400;
+                e.solid = true; e.scale = 1.05;
+                e.sprite_prefix = "PAIN";
+                e.sprite_frame = 'A';
+                e.rotatable = !map_.is_procedural;
+                e.sprite = pick_spr("PAINA1", "BARON");
+                entities_.push_back(e);
+                ++total_enemies_;
+                break;
+            }
+            case 64: // Arch-Vile (DOOM II)
+            {
+                Entity e;
+                e.kind = EntityKind::Enemy;
+                e.archetype = EnemyArchetype::ArchVile;
+                e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
+                e.radius = 20.0; e.height = 56.0;
+                e.hp = e.max_hp = 700;
+                e.solid = true; e.scale = 1.05;
+                e.sprite_prefix = "VILE";
+                e.sprite_frame = 'A';
+                e.rotatable = !map_.is_procedural;
+                e.sprite = pick_spr("VILEA1D1", "BARON");
+                entities_.push_back(e);
+                ++total_enemies_;
+                break;
+            }
+            case 84: // Wolfenstein SS (DOOM II)
+            {
+                Entity e;
+                e.kind = EntityKind::Enemy;
+                e.archetype = EnemyArchetype::WolfSS;
+                e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
+                e.radius = 18.0; e.height = 56.0;
+                e.hp = e.max_hp = 50;
+                e.solid = true; e.scale = 1.0;
+                e.sprite_prefix = "SSWV";
+                e.sprite_frame = 'A';
+                e.rotatable = !map_.is_procedural;
+                e.sprite = pick_spr("SSWVA1", "TROOPER");
+                e.drop_pickup = PickupKind::AmmoClip;
                 entities_.push_back(e);
                 ++total_enemies_;
                 break;
@@ -409,34 +599,37 @@ void GameEngine::SpawnEntitiesFromMap() {
                 e.sprite = pick_spr("MEDIA0", "MEDIKIT"); e.scale = 1.0;
                 entities_.push_back(e); break;
             }
-            case 2014: { // Health bonus (DOOM WAD)
-                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::Stimpack;
+            case 2014: { // Health bonus (+1 HP up to 200)
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::HealthBonus;
                 e.x = t.x; e.y = t.y; e.z = fz; e.radius = 14.0;
                 e.sprite = pick_spr("BON1A0", "MEDIKIT"); e.scale = 1.0;
-                entities_.push_back(e); break;
+                entities_.push_back(e); ++total_items_; break;
             }
-            case 2015: { // Armor bonus (DOOM WAD)
-                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::Armor;
+            case 2015: { // Armor bonus (+1 Armor up to 200)
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::ArmorBonus;
                 e.x = t.x; e.y = t.y; e.z = fz; e.radius = 14.0;
                 e.sprite = pick_spr("BON2A0", "ARMOR"); e.scale = 1.0;
-                entities_.push_back(e); break;
+                entities_.push_back(e); ++total_items_; break;
             }
-            case 2007: case 2048: { // Ammo clip/box
-                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::AmmoClip;
+            case 2007: case 2048: { // Ammo clip / box
+                Entity e; e.kind = EntityKind::Pickup;
+                e.pickup = (t.type == 2048) ? PickupKind::AmmoBox : PickupKind::AmmoClip;
                 e.x = t.x; e.y = t.y; e.z = fz; e.radius = 16.0;
                 e.sprite = (t.type == 2048) ? pick_spr("AMMOA0", "AMMO") : pick_spr("CLIPA0", "AMMO");
                 e.scale = map_.is_procedural ? 0.9 : 1.0;
                 entities_.push_back(e); break;
             }
-            case 2008: case 2049: { // Shells
-                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::Shells;
+            case 2008: case 2049: { // Shells / box
+                Entity e; e.kind = EntityKind::Pickup;
+                e.pickup = (t.type == 2049) ? PickupKind::ShellBox : PickupKind::Shells;
                 e.x = t.x; e.y = t.y; e.z = fz; e.radius = 16.0;
                 e.sprite = (t.type == 2049) ? pick_spr("SBOXA0", "SHELLS") : pick_spr("SHELA0", "SHELLS");
                 e.scale = map_.is_procedural ? 0.95 : 1.0;
                 entities_.push_back(e); break;
             }
-            case 2018: case 2019: { // Armor
-                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::Armor;
+            case 2018: case 2019: { // Green (100) / Blue (200) Armor
+                Entity e; e.kind = EntityKind::Pickup;
+                e.pickup = (t.type == 2019) ? PickupKind::BlueArmor : PickupKind::Armor;
                 e.x = t.x; e.y = t.y; e.z = fz; e.radius = 16.0;
                 e.sprite = (t.type == 2018) ? pick_spr("ARM1A0", "ARMOR") : pick_spr("ARM2A0", "ARMOR");
                 e.scale = map_.is_procedural ? 0.95 : 1.0;
@@ -447,6 +640,54 @@ void GameEngine::SpawnEntitiesFromMap() {
                 e.x = t.x; e.y = t.y; e.z = fz; e.radius = 18.0;
                 e.sprite = pick_spr("SHOTA0", "SHOTGUN"); e.scale = map_.is_procedural ? 1.05 : 1.0;
                 entities_.push_back(e); break;
+            }
+            case 82: { // Super Shotgun (DOOM II)
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::SuperShotgun;
+                e.x = t.x; e.y = t.y; e.z = fz; e.radius = 18.0;
+                e.sprite = pick_spr("SGN2A0", "SHOTGUN"); e.scale = 1.0;
+                entities_.push_back(e); break;
+            }
+            case 83: { // Megasphere (DOOM II)
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::Megasphere;
+                e.x = t.x; e.y = t.y; e.z = fz; e.radius = 18.0; e.fullbright = true;
+                e.sprite = pick_spr("MEGAA0", "MEDIKIT"); e.scale = 1.0;
+                entities_.push_back(e); ++total_items_; break;
+            }
+            case 2022: { // Invulnerability Sphere
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::Invulnerability;
+                e.x = t.x; e.y = t.y; e.z = fz; e.radius = 18.0; e.fullbright = true;
+                e.sprite = pick_spr("PINVA0", "MEDIKIT"); e.scale = 1.0;
+                entities_.push_back(e); ++total_items_; break;
+            }
+            case 2023: { // Berserk Pack
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::Berserk;
+                e.x = t.x; e.y = t.y; e.z = fz; e.radius = 18.0; e.fullbright = true;
+                e.sprite = pick_spr("PSTRA0", "MEDIKIT"); e.scale = 1.0;
+                entities_.push_back(e); ++total_items_; break;
+            }
+            case 2024: { // Partial Invisibility
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::Invisibility;
+                e.x = t.x; e.y = t.y; e.z = fz; e.radius = 18.0; e.fullbright = true;
+                e.sprite = pick_spr("PINSA0", "MEDIKIT"); e.scale = 1.0;
+                entities_.push_back(e); ++total_items_; break;
+            }
+            case 2025: { // Radiation Suit
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::RadSuit;
+                e.x = t.x; e.y = t.y; e.z = fz; e.radius = 18.0;
+                e.sprite = pick_spr("SUITA0", "ARMOR"); e.scale = 1.0;
+                entities_.push_back(e); break;
+            }
+            case 2026: { // Computer Area Map
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::ComputerMap;
+                e.x = t.x; e.y = t.y; e.z = fz; e.radius = 18.0; e.fullbright = true;
+                e.sprite = pick_spr("PMAPA0", "KEY"); e.scale = 1.0;
+                entities_.push_back(e); ++total_items_; break;
+            }
+            case 2045: { // Light Amplification Visor
+                Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::LightAmp;
+                e.x = t.x; e.y = t.y; e.z = fz; e.radius = 18.0; e.fullbright = true;
+                e.sprite = pick_spr("PVISA0", "KEY"); e.scale = 1.0;
+                entities_.push_back(e); ++total_items_; break;
             }
             case 5: case 40: { // Blue Keycard / Skull
                 Entity e; e.kind = EntityKind::Pickup; e.pickup = PickupKind::BlueKey;
@@ -580,6 +821,37 @@ void GameEngine::SpawnEntitiesFromMap() {
                 e.sprite = pick_spr("BAR1A0", "BARREL"); e.scale = 0.98;
                 entities_.push_back(e); break;
             }
+            case 72: { // Commander Keen (MAP32 hanging trigger)
+                Entity e; e.kind = EntityKind::Enemy;
+                e.archetype = EnemyArchetype::CommanderKeen;
+                e.x = t.x; e.y = t.y; e.z = fz + 40.0; e.yaw = t.angle;
+                e.radius = 18.0; e.height = 72.0;
+                e.hp = e.max_hp = 100; e.solid = true; e.scale = 1.0;
+                e.sprite_prefix = "KEEN"; e.sprite_frame = 'A';
+                e.sprite = pick_spr("KEENA0", "IMP");
+                entities_.push_back(e); break;
+            }
+            case 88: { // Romero Head (MAP30 Icon of Sin kill target)
+                Entity e; e.kind = EntityKind::Enemy;
+                e.archetype = EnemyArchetype::RomeroHead;
+                e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
+                e.radius = 24.0; e.height = 48.0;
+                e.hp = e.max_hp = 250; e.solid = true; e.scale = 1.0;
+                e.sprite_prefix = "BBRN"; e.sprite_frame = 'A';
+                e.sprite = pick_spr("BBRNA0", "BARON");
+                entities_.push_back(e); break;
+            }
+            case 89: { // Icon of Sin Cube Shooter (MAP30)
+                has_boss_shooter_ = true;
+                boss_shooter_x_ = t.x;
+                boss_shooter_y_ = t.y;
+                boss_shooter_z_ = fz + 32.0;
+                break;
+            }
+            case 87: { // Icon of Sin Spawn Spot (MAP30)
+                boss_targets_.push_back({t.x, t.y, fz});
+                break;
+            }
             default: break;
         }
     }
@@ -589,8 +861,9 @@ void GameEngine::SpawnEntitiesFromMap() {
         player_.y = (map_.min_y + map_.max_y) * 0.5;
     }
 
-    // Record original spawn coordinates for Nightmare! enemy respawning
+    // Assign stable IDs and record original spawn coordinates for Nightmare! respawning
     for (auto& e : entities_) {
+        e.id = next_entity_id_++;
         if (e.kind == EntityKind::Enemy) {
             e.spawn_x = e.x;
             e.spawn_y = e.y;
@@ -727,7 +1000,7 @@ void GameEngine::HandleMenuInput(const InputState& input) {
                 break;
             case 12: // Back
                 mode_ = settings_return_mode_;
-                menu_selection_ = (settings_return_mode_ == GameMode::Title) ? 2 : 1;
+                menu_selection_ = 3;
                 mixer_.Play(SfxId::SwitchOn, 0.7f);
                 break;
             default: break;
@@ -735,10 +1008,10 @@ void GameEngine::HandleMenuInput(const InputState& input) {
     };
 
     if (mode_ == GameMode::Title) {
-        constexpr int kCount = 4;
+        constexpr int kCount = 5;
         if (input.mouse_moved || input.mouse_clicked) {
             for (int i = 0; i < kCount; ++i) {
-                int y = 98 + i * 14;
+                int y = 92 + i * 13;
                 if (input.mouse_y >= y - 2 && input.mouse_y <= y + 9 &&
                     input.mouse_x >= 32 && input.mouse_x <= kScreenWidth - 32) {
                     if (menu_selection_ != i) mixer_.Play(SfxId::SwitchOn, 0.35f);
@@ -759,8 +1032,8 @@ void GameEngine::HandleMenuInput(const InputState& input) {
             should_quit_ = true;
             return;
         }
-        // Adjust difficulty level directly on the Main Menu row 1 (Left/Right or A/D)
-        if (menu_selection_ == 1 && (input.left_pressed || input.right_pressed)) {
+        // Adjust difficulty level directly on the Main Menu row 2 (Left/Right or A/D)
+        if (menu_selection_ == 2 && (input.left_pressed || input.right_pressed)) {
             int dir = input.right_pressed ? +1 : -1;
             config_.skill = ((config_.skill - 1 + dir + 5) % 5) + 1;
             ShowMessage(std::string("SKILL: ") + GetSkillParams(config_.skill).name, 90);
@@ -769,7 +1042,7 @@ void GameEngine::HandleMenuInput(const InputState& input) {
         }
         bool activate = input.confirm_pressed;
         if (input.mouse_clicked) {
-            int y = 98 + menu_selection_ * 14;
+            int y = 92 + menu_selection_ * 13;
             if (input.mouse_y >= y - 2 && input.mouse_y <= y + 9) activate = true;
         }
         if (activate) {
@@ -789,11 +1062,17 @@ void GameEngine::HandleMenuInput(const InputState& input) {
                 mode_ = GameMode::Playing;
                 UpdateMusicForMode();
             } else if (menu_selection_ == 1) {
+                mixer_.Play(SfxId::SwitchOn, 0.6f);
+                RefreshSaveSlots();
+                saveload_return_mode_ = GameMode::Title;
+                mode_ = GameMode::LoadGame;
+                menu_selection_ = 0;
+            } else if (menu_selection_ == 2) {
                 int dir = (input.mouse_clicked && input.mouse_x < kScreenWidth / 2) ? -1 : +1;
                 config_.skill = ((config_.skill - 1 + dir + 5) % 5) + 1;
                 ShowMessage(std::string("SKILL: ") + GetSkillParams(config_.skill).name, 90);
                 mixer_.Play(SfxId::SwitchOn, 0.6f);
-            } else if (menu_selection_ == 2) {
+            } else if (menu_selection_ == 3) {
                 mixer_.Play(SfxId::SwitchOn, 0.6f);
                 settings_return_mode_ = GameMode::Title;
                 mode_ = GameMode::Settings;
@@ -806,11 +1085,11 @@ void GameEngine::HandleMenuInput(const InputState& input) {
     }
 
     if (mode_ == GameMode::Paused) {
-        constexpr int kCount = 5;
+        constexpr int kCount = 7;
         if (input.mouse_moved || input.mouse_clicked) {
             for (int i = 0; i < kCount; ++i) {
-                int y = 60 + i * 18;
-                if (input.mouse_y >= y - 2 && input.mouse_y <= y + 14 &&
+                int y = 50 + i * 15;
+                if (input.mouse_y >= y - 2 && input.mouse_y <= y + 10 &&
                     input.mouse_x >= 40 && input.mouse_x <= kScreenWidth - 40) {
                     if (menu_selection_ != i) mixer_.Play(SfxId::SwitchOn, 0.35f);
                     menu_selection_ = i;
@@ -832,24 +1111,108 @@ void GameEngine::HandleMenuInput(const InputState& input) {
         }
         bool activate = input.confirm_pressed;
         if (input.mouse_clicked) {
-            int y = 60 + menu_selection_ * 18;
-            if (input.mouse_y >= y - 2 && input.mouse_y <= y + 14) activate = true;
+            int y = 50 + menu_selection_ * 15;
+            if (input.mouse_y >= y - 2 && input.mouse_y <= y + 10) activate = true;
         }
         if (activate) {
             mixer_.Play(SfxId::SwitchOn, 0.6f);
             if (menu_selection_ == 0) {
                 mode_ = GameMode::Playing;
             } else if (menu_selection_ == 1) {
+                RefreshSaveSlots();
+                saveload_return_mode_ = GameMode::Paused;
+                mode_ = GameMode::SaveGame;
+                menu_selection_ = 0;
+            } else if (menu_selection_ == 2) {
+                RefreshSaveSlots();
+                saveload_return_mode_ = GameMode::Paused;
+                mode_ = GameMode::LoadGame;
+                menu_selection_ = 0;
+            } else if (menu_selection_ == 3) {
                 settings_return_mode_ = GameMode::Paused;
                 mode_ = GameMode::Settings;
                 menu_selection_ = 0;
-            } else if (menu_selection_ == 2) {
+            } else if (menu_selection_ == 4) {
                 RestartLevel();
                 mode_ = GameMode::Playing;
-            } else if (menu_selection_ == 3) {
+            } else if (menu_selection_ == 5) {
                 ReturnToMainMenu();
             } else {
                 should_quit_ = true;
+            }
+        }
+        return;
+    }
+
+    if (mode_ == GameMode::SaveGame || mode_ == GameMode::LoadGame) {
+        constexpr int kCount = kSaveSlotCount + 1;
+        bool is_save = (mode_ == GameMode::SaveGame);
+        auto return_back = [&]() {
+            mode_ = saveload_return_mode_;
+            if (saveload_return_mode_ == GameMode::Title) {
+                menu_selection_ = 1;
+            } else {
+                menu_selection_ = is_save ? 1 : 2;
+            }
+        };
+        if (input.mouse_moved || input.mouse_clicked) {
+            for (int i = 0; i < kSaveSlotCount; ++i) {
+                int y = 44 + i * 16;
+                if (input.mouse_y >= y - 2 && input.mouse_y <= y + 10 &&
+                    input.mouse_x >= 24 && input.mouse_x <= kScreenWidth - 24) {
+                    if (menu_selection_ != i) mixer_.Play(SfxId::SwitchOn, 0.35f);
+                    menu_selection_ = i;
+                    break;
+                }
+            }
+            int back_y = 44 + kSaveSlotCount * 16 + 4;
+            if (input.mouse_y >= back_y - 2 && input.mouse_y <= back_y + 9 &&
+                input.mouse_x >= 100 && input.mouse_x <= kScreenWidth - 100) {
+                if (menu_selection_ != kSaveSlotCount) mixer_.Play(SfxId::SwitchOn, 0.35f);
+                menu_selection_ = kSaveSlotCount;
+            }
+        }
+        if (input.pause_pressed) {
+            return_back();
+            mixer_.Play(SfxId::SwitchOn, 0.6f);
+            return;
+        }
+        if (input.up_pressed) {
+            menu_selection_ = (menu_selection_ + kCount - 1) % kCount;
+            mixer_.Play(SfxId::SwitchOn, 0.45f);
+        }
+        if (input.down_pressed) {
+            menu_selection_ = (menu_selection_ + 1) % kCount;
+            mixer_.Play(SfxId::SwitchOn, 0.45f);
+        }
+        bool activate = input.confirm_pressed;
+        if (input.mouse_clicked) {
+            int y = (menu_selection_ < kSaveSlotCount)
+                        ? (44 + menu_selection_ * 16)
+                        : (44 + kSaveSlotCount * 16 + 4);
+            if (input.mouse_y >= y - 2 && input.mouse_y <= y + 10) activate = true;
+        }
+        if (activate) {
+            if (menu_selection_ == kSaveSlotCount) {
+                return_back();
+                mixer_.Play(SfxId::SwitchOn, 0.6f);
+            } else {
+                std::string slot = "slot" + std::to_string(menu_selection_ + 1);
+                if (is_save) {
+                    if (SaveGame(slot)) {
+                        RefreshSaveSlots();
+                        mixer_.Play(SfxId::PowerUp, 0.65f);
+                        mode_ = GameMode::Playing;
+                    }
+                } else {
+                    if (save_slots_[menu_selection_].exists && LoadGame(slot)) {
+                        mixer_.Play(SfxId::PowerUp, 0.65f);
+                        UpdateMusicForMode();
+                    } else {
+                        mixer_.Play(SfxId::PlayerHurt, 0.4f);
+                        ShowMessage("EMPTY SAVE SLOT", 60);
+                    }
+                }
             }
         }
         return;
@@ -870,7 +1233,7 @@ void GameEngine::HandleMenuInput(const InputState& input) {
         }
         if (input.pause_pressed) {
             mode_ = settings_return_mode_;
-            menu_selection_ = (settings_return_mode_ == GameMode::Title) ? 2 : 1;
+            menu_selection_ = 3;
             mixer_.Play(SfxId::SwitchOn, 0.6f);
             return;
         }
@@ -951,6 +1314,12 @@ void GameEngine::Tick(const InputState& input) {
     if (input.automap_pressed) {
         automap_open_ = !automap_open_;
     }
+    if (input.save_pressed) {
+        SaveGame("quick");
+    }
+    if (input.load_pressed) {
+        LoadGame("quick");
+    }
     if (!input.typed_chars.empty()) {
         ProcessCheats(input.typed_chars);
     }
@@ -958,6 +1327,7 @@ void GameEngine::Tick(const InputState& input) {
     UpdateSectors();
     UpdatePlayer(input);
     UpdateEntities();
+    UpdateIconOfSin();
 }
 
 void GameEngine::ProcessCheats(const std::string& typed) {
@@ -1000,7 +1370,7 @@ void GameEngine::ProcessCheats(const std::string& typed) {
         mixer_.Play(SfxId::PowerUp, 0.75f);
     } else if (ends_with("IDKFA") || ends_with("IDFA")) {
         bool with_keys = ends_with("IDKFA");
-        for (int i = 0; i < 8; ++i) player_.has_weapon[i] = true;
+        for (int i = 0; i < static_cast<int>(player_.has_weapon.size()); ++i) player_.has_weapon[i] = true;
         player_.bullets = player_.max_bullets;
         player_.shells = player_.max_shells;
         player_.rockets = player_.max_rockets;
@@ -1058,7 +1428,7 @@ void GameEngine::MoveWithCollision(double& x, double& y, double z, double radius
                     double high_floor = std::max(s0.floor_height, s1.floor_height);
                     double clearance = low_ceil - high_floor;
                     double step_h = is_player ? kMaxStepHeight : 20.0;
-                    if (clearance < (is_player ? kPlayerHeight * 0.72 : 44.0) ||
+                    if (clearance < (is_player ? kPlayerHeight - 4.0 : 44.0) ||
                         (high_floor - z) > step_h) {
                         blocking = true;
                     }
@@ -1106,10 +1476,14 @@ void GameEngine::MoveWithCollision(double& x, double& y, double z, double radius
 }
 
 void GameEngine::UpdatePlayer(const InputState& input) {
-    // Decay visual timers
+    // Decay visual & powerup timers
     if (player_.weapon_cooldown > 0) --player_.weapon_cooldown;
     if (player_.muzzle_flash > 0) --player_.muzzle_flash;
     if (player_.damage_cooldown > 0) --player_.damage_cooldown;
+    if (player_.invuln_tics > 0) --player_.invuln_tics;
+    if (player_.invis_tics > 0) --player_.invis_tics;
+    if (player_.radsuit_tics > 0) --player_.radsuit_tics;
+    if (player_.lightamp_tics > 0) --player_.lightamp_tics;
     if (player_.face_pain_tics > 0) --player_.face_pain_tics;
     if (player_.face_ouch_tics > 0) --player_.face_ouch_tics;
     if (player_.face_evil_tics > 0) --player_.face_evil_tics;
@@ -1121,12 +1495,22 @@ void GameEngine::UpdatePlayer(const InputState& input) {
     player_.damage_flash = std::max(0.0f, player_.damage_flash - 0.04f);
     player_.pickup_flash = std::max(0.0f, player_.pickup_flash - 0.05f);
 
-    // Weapon switching (1 toggles Fist/Chainsaw, 2-7 select arsenal) with smooth lower/raise animation
+    // Weapon switching (1 toggles Fist/Chainsaw, 3 toggles Shotgun/Super Shotgun, 2-7 select arsenal)
     if (input.weapon_select == 0) {
         if (player_.weapon == WeaponType::Fist && player_.has_weapon[static_cast<int>(WeaponType::Chainsaw)]) {
             RequestWeaponSwitch(WeaponType::Chainsaw);
         } else {
             RequestWeaponSwitch(WeaponType::Fist);
+        }
+    } else if (input.weapon_select == 2) {
+        bool has_sg = player_.has_weapon[static_cast<int>(WeaponType::Shotgun)];
+        bool has_ssg = player_.has_weapon[static_cast<int>(WeaponType::SuperShotgun)];
+        if (player_.weapon == WeaponType::SuperShotgun && has_sg) {
+            RequestWeaponSwitch(WeaponType::Shotgun);
+        } else if (has_ssg && (player_.weapon == WeaponType::Shotgun || !has_sg)) {
+            RequestWeaponSwitch(WeaponType::SuperShotgun);
+        } else if (has_sg) {
+            RequestWeaponSwitch(WeaponType::Shotgun);
         }
     } else if (input.weapon_select >= 1 && input.weapon_select <= 6 &&
                player_.has_weapon[input.weapon_select]) {
@@ -1177,7 +1561,7 @@ void GameEngine::UpdatePlayer(const InputState& input) {
     MoveWithCollision(player_.x, player_.y, player_.z, kPlayerRadius, dx, dy, true);
     CheckWalkTriggers(prev_x, prev_y, player_.x, player_.y);
 
-    player_.move_speed = std::hypot(dx, dy);
+    player_.move_speed = std::hypot(player_.x - prev_x, player_.y - prev_y);
     if (player_.move_speed > 0.5) {
         player_.bob_phase += 0.22;
         player_.view_bob = std::sin(player_.bob_phase) * 2.8 * std::min(1.0, player_.move_speed / 6.0);
@@ -1194,7 +1578,8 @@ void GameEngine::UpdatePlayer(const InputState& input) {
         player_.z += (s.floor_height - player_.z) * 0.35;
         if (std::abs(s.floor_height - player_.z) < 0.25) player_.z = s.floor_height;
 
-        if (s.special == SectorSpecial::DamageFloor && player_.damage_cooldown <= 0) {
+        if (s.special == SectorSpecial::DamageFloor && player_.damage_cooldown <= 0 &&
+            player_.radsuit_tics <= 0) {
             DamagePlayer(5, "OUCH! TOXIC FLOOR!");
             player_.damage_cooldown = 22;
         }
@@ -1210,129 +1595,152 @@ void GameEngine::UpdatePlayer(const InputState& input) {
 }
 
 void GameEngine::HandleUseAction() {
-    // Check nearby doors & exit switches in front of player (reach ~72 map units)
+    // Check usable doors, lifts, floors, and switches in front of player (reach ~72 map units)
     Vec2 p{player_.x, player_.y};
     Vec2 fwd{std::cos(player_.yaw), std::sin(player_.yaw)};
     Vec2 probe = p + fwd * 64.0;
 
-    auto toggle_switch_tex = [&](Linedef& ld) {
-        if (ld.front_side < 0 || static_cast<size_t>(ld.front_side) >= map_.sidedefs.size()) return;
-        auto swap_one = [](std::string& tex) {
-            if (tex.rfind("SW1", 0) == 0) {
-                tex[2] = '2';
-            }
-        };
-        Sidedef& sd = map_.sidedefs[ld.front_side];
-        swap_one(sd.mid_tex);
-        swap_one(sd.upper_tex);
-        swap_one(sd.lower_tex);
-    };
+    // Pick the closest valid usable linedef (prefer direct forward ray hit, then nearest in front)
+    int best_idx = -1;
+    double best_score = 1e9;
+    bool best_was_ray = false;
 
-    bool activated = false;
-    for (auto& ld : map_.linedefs) {
-        if (ld.special == LineSpecial::None) continue;
+    // Compute closest opaque wall along the forward ray so we don't press buttons through solid walls
+    double solid_wall_dist = 72.0;
+    for (const auto& ld : map_.linedefs) {
         if (ld.v1 < 0 || ld.v2 < 0) continue;
+        if (ld.special != LineSpecial::None && !ld.walk_trigger && !ld.gun_trigger) continue;
+        if (ld.back_side >= 0) continue;
         Vec2 a{map_.vertices[ld.v1].x, map_.vertices[ld.v1].y};
         Vec2 b{map_.vertices[ld.v2].x, map_.vertices[ld.v2].y};
-        double dist = std::min(DistancePointToSegment(p, a, b), DistancePointToSegment(probe, a, b));
-        if (dist > 72.0) continue;
-
-        if (ld.special == LineSpecial::ExitLevel) {
-            toggle_switch_tex(ld);
-            mixer_.Play(SfxId::ExitSwitch, 0.9f);
-            mode_ = GameMode::LevelClear;
-            UpdateMusicForMode();
-            ShowMessage("LEVEL COMPLETE!");
-            return;
+        double t = 0.0;
+        if (RaySegmentIntersectT(p, fwd, a, b, t) && t < solid_wall_dist) {
+            solid_wall_dist = t;
         }
-        if (ld.special == LineSpecial::LiftLower && ld.tag > 0) {
-            for (auto& s : map_.sectors) {
-                if (s.tag == ld.tag && s.is_lift) {
-                    s.lift_down = true;
-                    s.lift_timer = 105; // 3s wait at bottom
-                    toggle_switch_tex(ld);
-                    mixer_.Play(SfxId::SwitchOn, 0.7f);
-                    mixer_.Play(SfxId::LiftStart, 0.8f);
-                    activated = true;
-                }
+    }
+
+    for (size_t i = 0; i < map_.linedefs.size(); ++i) {
+        const auto& ld = map_.linedefs[i];
+        if (ld.special == LineSpecial::None) continue;
+        if (ld.walk_trigger || ld.gun_trigger || ld.monster_only) continue;
+        if (ld.one_shot && ld.triggered) continue;
+        if (ld.v1 < 0 || ld.v2 < 0) continue;
+
+        Vec2 a{map_.vertices[ld.v1].x, map_.vertices[ld.v1].y};
+        Vec2 b{map_.vertices[ld.v2].x, map_.vertices[ld.v2].y};
+
+        double t = 0.0;
+        if (RaySegmentIntersectT(p, fwd, a, b, t) && t <= 72.0 && t <= solid_wall_dist + 4.0) {
+            if (!best_was_ray || t < best_score) {
+                best_was_ray = true;
+                best_score = t;
+                best_idx = static_cast<int>(i);
             }
             continue;
         }
-        if (ld.special == LineSpecial::DoorNormal ||
-            ld.special == LineSpecial::DoorYellowKey ||
-            ld.special == LineSpecial::DoorBlueKey ||
-            ld.special == LineSpecial::DoorRedKey) {
-            if (ld.special == LineSpecial::DoorYellowKey && !player_.has_yellow_key) {
-                ShowMessage("YOU NEED A YELLOW KEY!");
-                return;
-            }
-            if (ld.special == LineSpecial::DoorBlueKey && !player_.has_blue_key) {
-                ShowMessage("YOU NEED A BLUE KEY!");
-                return;
-            }
-            if (ld.special == LineSpecial::DoorRedKey && !player_.has_red_key) {
-                ShowMessage("YOU NEED A RED KEY!");
-                return;
-            }
-            // Support both local doors (adjacent sector) and remote tagged switch doors
-            if (ld.tag > 0) {
-                toggle_switch_tex(ld);
-                mixer_.Play(SfxId::SwitchOn, 0.7f);
-                for (auto& s : map_.sectors) {
-                    if (s.tag == ld.tag && s.is_door) {
-                        s.door_open = true;
-                        s.door_target = s.base_ceil;
-                        s.door_timer = 150;
-                        mixer_.Play(SfxId::DoorOpen, 0.8f);
-                        activated = true;
-                    }
-                }
-            } else {
-                int target_sec = -1;
-                if (ld.back_side >= 0) {
-                    int bs = map_.sidedefs[ld.back_side].sector;
-                    if (bs >= 0 && map_.sectors[bs].is_door) target_sec = bs;
-                }
-                if (target_sec < 0 && ld.front_side >= 0) {
-                    int fs = map_.sidedefs[ld.front_side].sector;
-                    if (fs >= 0 && map_.sectors[fs].is_door) target_sec = fs;
-                }
-                if (target_sec >= 0) {
-                    Sector& s = map_.sectors[target_sec];
-                    s.door_open = true;
-                    s.door_target = s.base_ceil;
-                    s.door_timer = 150; // ~4.3s before closing
-                    mixer_.Play(SfxId::DoorOpen, 0.8f);
-                    activated = true;
-                }
+
+        if (!best_was_ray) {
+            Vec2 cp = ClosestPointOnSegment(p, a, b);
+            Vec2 to_cp = cp - p;
+            double dist_p = to_cp.Length();
+            double dist_probe = DistancePointToSegment(probe, a, b);
+            double dist = std::min(dist_p, dist_probe);
+            if (dist <= 64.0 && to_cp.Dot(fwd) >= -8.0 && dist < best_score) {
+                best_score = dist;
+                best_idx = static_cast<int>(i);
             }
         }
     }
 
-    // Fallback: also open any door sector directly ahead even if linedef special wasn't on front side
+    bool activated = false;
+    if (best_idx >= 0) {
+        Linedef& ld = map_.linedefs[best_idx];
+        int req_key = LinedefRequiredKey(ld);
+        if (req_key == 1 && !player_.has_blue_key) {
+            ShowMessage("YOU NEED A BLUE KEY!");
+            return;
+        }
+        if (req_key == 2 && !player_.has_yellow_key) {
+            ShowMessage("YOU NEED A YELLOW KEY!");
+            return;
+        }
+        if (req_key == 3 && !player_.has_red_key) {
+            ShowMessage("YOU NEED A RED KEY!");
+            return;
+        }
+
+        activated = ActivateLineSpecial(ld);
+        if (activated && ld.special != LineSpecial::ExitLevel) {
+            bool swapped = SwapSwitchTex(map_, ld, '1', '2');
+            if (swapped) {
+                mixer_.Play(SfxId::SwitchOn, 0.7f);
+                if (!ld.one_shot) {
+                    ld.switch_reset_tics = 35;
+                }
+            } else if (!ld.manual_door) {
+                mixer_.Play(SfxId::SwitchOn, 0.65f);
+            }
+        }
+    }
+
+    // Fallback: also open an unlocked door sector directly ahead even if linedef special wasn't on front side
     if (!activated) {
         int probe_sec = map_.PointInSector(probe.x, probe.y);
         if (probe_sec >= 0 && map_.sectors[probe_sec].is_door) {
-            Sector& s = map_.sectors[probe_sec];
-            s.door_open = true;
-            s.door_target = s.base_ceil;
-            s.door_timer = 150;
-            mixer_.Play(SfxId::DoorOpen, 0.8f);
+            bool locked = false;
+            for (const auto& ld : map_.linedefs) {
+                if (LinedefRequiredKey(ld) == 0) continue;
+                bool touches = false;
+                if (ld.back_side >= 0 && map_.sidedefs[ld.back_side].sector == probe_sec) touches = true;
+                if (ld.front_side >= 0 && map_.sidedefs[ld.front_side].sector == probe_sec) touches = true;
+                if (touches) { locked = true; break; }
+            }
+            if (!locked) {
+                Sector& s = map_.sectors[probe_sec];
+                s.door_open = true;
+                s.door_stay_open = false;
+                s.door_target = s.base_ceil;
+                s.door_speed = 4.0;
+                s.door_timer = 150;
+                mixer_.Play(SfxId::DoorOpen, 0.8f);
+            }
         }
     }
 }
 
-void GameEngine::ActivateLineSpecial(Linedef& ld) {
-    if (ld.one_shot && ld.triggered) return;
+bool GameEngine::ActivateLineSpecial(Linedef& ld) {
+    if (ld.one_shot && ld.triggered) return false;
+
+    auto collect_neighbors = [&](size_t sec_idx) {
+        std::vector<int> nbrs;
+        for (const auto& l : map_.linedefs) {
+            if (l.front_side < 0 || l.back_side < 0) continue;
+            int fs = map_.sidedefs[l.front_side].sector;
+            int bs = map_.sidedefs[l.back_side].sector;
+            if (fs == static_cast<int>(sec_idx) && bs >= 0 &&
+                static_cast<size_t>(bs) < map_.sectors.size() && bs != static_cast<int>(sec_idx)) {
+                nbrs.push_back(bs);
+            } else if (bs == static_cast<int>(sec_idx) && fs >= 0 &&
+                       static_cast<size_t>(fs) < map_.sectors.size() && fs != static_cast<int>(sec_idx)) {
+                nbrs.push_back(fs);
+            }
+        }
+        return nbrs;
+    };
+
+    bool activated = false;
+
     if (ld.special == LineSpecial::ExitLevel) {
         ld.triggered = true;
         mixer_.Play(SfxId::ExitSwitch, 0.9f);
         mode_ = GameMode::LevelClear;
         UpdateMusicForMode();
         ShowMessage("LEVEL COMPLETE!");
-        return;
+        return true;
     }
+
     if (ld.special == LineSpecial::Teleport) {
+        if (ld.monster_only) return false;
         // Find Teleport Destination (Thing 14) inside matching tag sector
         for (const auto& t : map_.things) {
             if (t.type != 14) continue;
@@ -1354,77 +1762,405 @@ void GameEngine::ActivateLineSpecial(Linedef& ld) {
 
                 mixer_.Play(SfxId::Teleport, 0.85f);
                 ld.triggered = true;
-                return;
+                return true;
             }
         }
-        return;
+        return false;
     }
+
     if (ld.special == LineSpecial::LiftLower && ld.tag > 0) {
+        for (size_t si = 0; si < map_.sectors.size(); ++si) {
+            Sector& s = map_.sectors[si];
+            if (s.tag != ld.tag) continue;
+            if (!s.is_lift) {
+                s.is_lift = true;
+                s.lift_high = s.floor_height;
+            }
+            if (!s.lift_down && s.floor_height >= s.lift_high - 0.5) {
+                s.lift_high = s.floor_height;
+            }
+            auto nbrs = collect_neighbors(si);
+            double low = s.lift_high;
+            for (int n : nbrs) {
+                low = std::min(low, map_.sectors[n].floor_height);
+            }
+            s.lift_low = std::min(low, s.lift_high);
+            s.lift_perpetual = false;
+            s.lift_down = true;
+            s.lift_timer = 105; // 3s wait at bottom
+            s.lift_speed = ld.fast ? 8.0 : 4.0;
+            activated = true;
+        }
+        if (activated) {
+            mixer_.Play(SfxId::LiftStart, 0.8f);
+            ld.triggered = true;
+        }
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::LiftPerpetual && ld.tag > 0) {
+        for (size_t si = 0; si < map_.sectors.size(); ++si) {
+            Sector& s = map_.sectors[si];
+            if (s.tag != ld.tag) continue;
+            auto nbrs = collect_neighbors(si);
+            double low = s.floor_height;
+            double high = s.floor_height;
+            for (int n : nbrs) {
+                low = std::min(low, map_.sectors[n].floor_height);
+                high = std::max(high, map_.sectors[n].floor_height);
+            }
+            s.is_lift = true;
+            s.lift_low = low;
+            s.lift_high = high;
+            s.lift_perpetual = true;
+            s.lift_down = true;
+            s.lift_timer = 105;
+            s.lift_speed = ld.fast ? 8.0 : 4.0;
+            activated = true;
+        }
+        if (activated) {
+            mixer_.Play(SfxId::LiftStart, 0.8f);
+            ld.triggered = true;
+        }
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::LiftStop && ld.tag > 0) {
         for (auto& s : map_.sectors) {
             if (s.tag == ld.tag && s.is_lift) {
-                s.lift_down = true;
-                s.lift_timer = 105;
-                mixer_.Play(SfxId::LiftStart, 0.8f);
-                ld.triggered = true;
+                s.lift_perpetual = false;
+                activated = true;
             }
         }
-        return;
+        if (activated) ld.triggered = true;
+        return activated;
     }
+
     if (ld.special == LineSpecial::FloorLower && ld.tag > 0) {
         for (size_t si = 0; si < map_.sectors.size(); ++si) {
             if (map_.sectors[si].tag != ld.tag) continue;
             Sector& s = map_.sectors[si];
-            double low = s.floor_height;
-            for (const auto& l : map_.linedefs) {
-                if (l.front_side < 0 || l.back_side < 0) continue;
-                int fs = map_.sidedefs[l.front_side].sector;
-                int bs = map_.sidedefs[l.back_side].sector;
-                if (fs == static_cast<int>(si) && bs >= 0) low = std::min(low, map_.sectors[bs].floor_height);
-                else if (bs == static_cast<int>(si) && fs >= 0) low = std::min(low, map_.sectors[fs].floor_height);
+            auto nbrs = collect_neighbors(si);
+            double target = s.floor_height;
+            if (ld.target_mode == 0) {
+                // Lowest adjacent floor
+                for (int n : nbrs) target = std::min(target, map_.sectors[n].floor_height);
+            } else {
+                // Highest adjacent floor (+8 for turbo mode 2)
+                double high = -32000.0;
+                for (int n : nbrs) high = std::max(high, map_.sectors[n].floor_height);
+                if (high > -31999.0) {
+                    target = high + (ld.target_mode == 2 ? 8.0 : 0.0);
+                }
             }
-            if (low < s.floor_height) {
-                s.floor_target = low;
+            if (target < s.floor_height) {
+                s.floor_target = target;
                 s.floor_moving = true;
-                s.floor_speed = 2.0;
-                ld.triggered = true;
+                s.floor_speed = ld.fast ? 4.0 : 2.0;
+                activated = true;
             }
         }
-        return;
+        if (activated) ld.triggered = true;
+        return activated;
     }
+
     if (ld.special == LineSpecial::FloorRaise && ld.tag > 0) {
         for (size_t si = 0; si < map_.sectors.size(); ++si) {
             if (map_.sectors[si].tag != ld.tag) continue;
             Sector& s = map_.sectors[si];
-            double high = s.ceil_height;
-            for (const auto& l : map_.linedefs) {
-                if (l.front_side < 0 || l.back_side < 0) continue;
-                int fs = map_.sidedefs[l.front_side].sector;
-                int bs = map_.sidedefs[l.back_side].sector;
-                if (fs == static_cast<int>(si) && bs >= 0 && map_.sectors[bs].floor_height > s.floor_height)
-                    high = std::min(high, map_.sectors[bs].floor_height);
-                else if (bs == static_cast<int>(si) && fs >= 0 && map_.sectors[fs].floor_height > s.floor_height)
-                    high = std::min(high, map_.sectors[fs].floor_height);
+            auto nbrs = collect_neighbors(si);
+            double target = s.floor_height;
+            switch (ld.target_mode) {
+                case 0: {
+                    // Next higher adjacent floor
+                    double next_h = 32000.0;
+                    for (int n : nbrs) {
+                        double nf = map_.sectors[n].floor_height;
+                        if (nf > s.floor_height + 0.01 && nf < next_h) next_h = nf;
+                    }
+                    if (next_h < 31999.0) target = std::min(next_h, s.ceil_height);
+                    break;
+                }
+                case 1:
+                case 2: {
+                    // Lowest adjacent ceiling (-8 for mode 2)
+                    double min_c = s.ceil_height;
+                    for (int n : nbrs) min_c = std::min(min_c, map_.sectors[n].ceil_height);
+                    target = min_c - (ld.target_mode == 2 ? 8.0 : 0.0);
+                    break;
+                }
+                case 3: target = std::min(s.floor_height + 24.0, s.ceil_height); break;
+                case 4: target = std::min(s.floor_height + 32.0, s.ceil_height); break;
+                case 5: target = std::min(s.floor_height + 512.0, s.ceil_height); break;
+                case 6: {
+                    // Shortest lower texture height on this sector's two-sided lines
+                    double shortest = 32000.0;
+                    for (const auto& l : map_.linedefs) {
+                        if (l.front_side < 0 || l.back_side < 0) continue;
+                        int fs = map_.sidedefs[l.front_side].sector;
+                        int bs = map_.sidedefs[l.back_side].sector;
+                        if (fs != static_cast<int>(si) && bs != static_cast<int>(si)) continue;
+                        for (int sd_idx : {l.front_side, l.back_side}) {
+                            const std::string& lt = map_.sidedefs[sd_idx].lower_tex;
+                            if (lt.empty() || lt == "-") continue;
+                            if (const Image* img = assets_.FindTexture(lt)) {
+                                if (img->height > 0 && img->height < shortest) {
+                                    shortest = static_cast<double>(img->height);
+                                }
+                            }
+                        }
+                    }
+                    if (shortest < 31999.0) {
+                        target = std::min(s.floor_height + shortest, s.ceil_height);
+                    }
+                    break;
+                }
+                default: break;
             }
-            if (high > s.floor_height && high < s.ceil_height + 1.0) {
-                s.floor_target = high;
+            if (target > s.floor_height) {
+                s.floor_target = target;
                 s.floor_moving = true;
-                s.floor_speed = 2.0;
-                ld.triggered = true;
+                s.floor_speed = ld.fast ? 4.0 : 2.0;
+                activated = true;
             }
         }
-        return;
+        if (activated) ld.triggered = true;
+        return activated;
     }
-    if (ld.special == LineSpecial::DoorNormal && ld.tag > 0) {
+
+    if (ld.special == LineSpecial::StairsBuild && ld.tag > 0) {
+        double step_h = static_cast<double>(ld.target_mode > 0 ? ld.target_mode : 8);
+        double speed = ld.fast ? 4.0 : 1.0;
+        std::vector<uint8_t> visited(map_.sectors.size(), 0);
+        for (size_t si = 0; si < map_.sectors.size(); ++si) {
+            if (map_.sectors[si].tag != ld.tag || visited[si]) continue;
+            const std::string flat = map_.sectors[si].floor_tex;
+            double height = map_.sectors[si].floor_height;
+            int cur = static_cast<int>(si);
+            while (cur >= 0) {
+                visited[cur] = 1;
+                height += step_h;
+                Sector& s = map_.sectors[cur];
+                s.floor_target = std::min(height, s.ceil_height);
+                s.floor_moving = true;
+                s.floor_speed = speed;
+                activated = true;
+
+                int next = -1;
+                for (const auto& l : map_.linedefs) {
+                    if (l.front_side < 0 || l.back_side < 0) continue;
+                    int fs = map_.sidedefs[l.front_side].sector;
+                    int bs = map_.sidedefs[l.back_side].sector;
+                    if (fs == cur && bs >= 0 && static_cast<size_t>(bs) < map_.sectors.size() &&
+                        !visited[bs] && map_.sectors[bs].floor_tex == flat) {
+                        next = bs;
+                        break;
+                    }
+                }
+                cur = next;
+            }
+        }
+        if (activated) ld.triggered = true;
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::CrusherStart && ld.tag > 0) {
         for (auto& s : map_.sectors) {
-            if (s.tag == ld.tag && s.is_door) {
+            if (s.tag != ld.tag) continue;
+            if (!s.crusher_active) {
+                s.crusher_active = true;
+                s.crusher_down = true;
+                s.crusher_speed = (ld.target_mode == 2) ? 2.0 : 1.0;
+                s.crusher_low = s.floor_height + 8.0;
+                s.crusher_high = s.ceil_height;
+                activated = true;
+            }
+        }
+        if (activated) ld.triggered = true;
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::CrusherStop && ld.tag > 0) {
+        for (auto& s : map_.sectors) {
+            if (s.tag == ld.tag && s.crusher_active) {
+                s.crusher_active = false;
+                activated = true;
+            }
+        }
+        if (activated) ld.triggered = true;
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::LightOn && ld.tag > 0) {
+        for (auto& s : map_.sectors) {
+            if (s.tag == ld.tag) {
+                s.light_level = 255;
+                s.base_light = 255;
+                activated = true;
+            }
+        }
+        if (activated) ld.triggered = true;
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::LightOff && ld.tag > 0) {
+        for (auto& s : map_.sectors) {
+            if (s.tag == ld.tag) {
+                s.light_level = 35;
+                s.base_light = 35;
+                activated = true;
+            }
+        }
+        if (activated) ld.triggered = true;
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::LightDarkest && ld.tag > 0) {
+        for (size_t si = 0; si < map_.sectors.size(); ++si) {
+            if (map_.sectors[si].tag != ld.tag) continue;
+            Sector& s = map_.sectors[si];
+            int darkest = s.light_level;
+            for (int n : collect_neighbors(si)) {
+                darkest = std::min(darkest, map_.sectors[n].light_level);
+            }
+            s.light_level = darkest;
+            s.base_light = darkest;
+            activated = true;
+        }
+        if (activated) ld.triggered = true;
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::CeilingMove && ld.tag > 0) {
+        for (size_t si = 0; si < map_.sectors.size(); ++si) {
+            if (map_.sectors[si].tag != ld.tag) continue;
+            Sector& s = map_.sectors[si];
+            double target = s.ceil_height;
+            if (ld.target_mode == 0) {
+                // Raise to highest adjacent ceiling
+                for (int n : collect_neighbors(si)) {
+                    target = std::max(target, map_.sectors[n].ceil_height);
+                }
+            } else {
+                // Lower to floor + 8
+                target = s.floor_height + 8.0;
+            }
+            if (std::abs(target - s.ceil_height) > 0.5) {
+                s.ceil_target = target;
+                s.ceil_moving = true;
+                s.ceil_speed = 1.0;
+                activated = true;
+            }
+        }
+        if (activated) ld.triggered = true;
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::Donut && ld.tag > 0) {
+        for (size_t si = 0; si < map_.sectors.size(); ++si) {
+            if (map_.sectors[si].tag != ld.tag) continue;
+            Sector& pillar = map_.sectors[si];
+            auto pillar_nbrs = collect_neighbors(si);
+            if (pillar_nbrs.empty()) continue;
+            int ring_idx = pillar_nbrs[0];
+            Sector& ring = map_.sectors[ring_idx];
+            double target = ring.floor_height;
+            std::string new_flat = ring.floor_tex;
+            for (int n : collect_neighbors(static_cast<size_t>(ring_idx))) {
+                if (n != static_cast<int>(si)) {
+                    target = map_.sectors[n].floor_height;
+                    new_flat = map_.sectors[n].floor_tex;
+                    break;
+                }
+            }
+            pillar.floor_target = target;
+            pillar.floor_moving = true;
+            pillar.floor_speed = 1.0;
+            ring.floor_target = target;
+            ring.floor_moving = true;
+            ring.floor_speed = 1.0;
+            ring.floor_tex = new_flat;
+            activated = true;
+        }
+        if (activated) ld.triggered = true;
+        return activated;
+    }
+
+    if (ld.special == LineSpecial::DoorClose && ld.tag > 0) {
+        for (auto& s : map_.sectors) {
+            if (s.tag != ld.tag) continue;
+            s.is_door = true;
+            s.door_open = false;
+            s.door_stay_open = false;
+            s.door_target = s.floor_height;
+            s.door_speed = ld.fast ? 8.0 : 4.0;
+            s.door_timer = 0;
+            activated = true;
+        }
+        if (activated) {
+            mixer_.Play(SfxId::DoorClose, 0.75f);
+            ld.triggered = true;
+        }
+        return activated;
+    }
+
+    if (IsDoorSpecial(ld.special)) {
+        if (ld.manual_door || ld.tag == 0) {
+            int target_sec = -1;
+            if (ld.back_side >= 0) {
+                int bs = map_.sidedefs[ld.back_side].sector;
+                if (bs >= 0 && map_.sectors[bs].is_door) target_sec = bs;
+            }
+            if (target_sec < 0 && ld.front_side >= 0) {
+                int fs = map_.sidedefs[ld.front_side].sector;
+                if (fs >= 0 && map_.sectors[fs].is_door) target_sec = fs;
+            }
+            if (target_sec >= 0) {
+                Sector& s = map_.sectors[target_sec];
+                s.door_speed = ld.fast ? 8.0 : 4.0;
+                if (s.door_open && !ld.stay_open && ld.manual_door && !ld.one_shot) {
+                    s.door_open = false;
+                    s.door_stay_open = false;
+                    s.door_target = s.floor_height;
+                    mixer_.Play(SfxId::DoorClose, 0.75f);
+                } else {
+                    s.door_open = true;
+                    s.door_stay_open = ld.stay_open;
+                    s.door_target = s.base_ceil;
+                    s.door_timer = 150; // ~4.3s before closing (unless stay_open)
+                    mixer_.Play(SfxId::DoorOpen, 0.8f);
+                }
+                ld.triggered = true;
+                return true;
+            }
+        } else {
+            for (size_t si = 0; si < map_.sectors.size(); ++si) {
+                Sector& s = map_.sectors[si];
+                if (s.tag != ld.tag) continue;
+                if (!s.is_door) {
+                    s.is_door = true;
+                    double min_c = 1e9;
+                    for (int n : collect_neighbors(si)) {
+                        min_c = std::min(min_c, map_.sectors[n].ceil_height);
+                    }
+                    s.base_ceil = (min_c < 1e8 && min_c > s.floor_height + 8.0)
+                                      ? (min_c - 4.0)
+                                      : (s.floor_height + 104.0);
+                }
                 s.door_open = true;
+                s.door_stay_open = ld.stay_open;
                 s.door_target = s.base_ceil;
+                s.door_speed = ld.fast ? 8.0 : 4.0;
                 s.door_timer = 150;
+                activated = true;
+            }
+            if (activated) {
                 mixer_.Play(SfxId::DoorOpen, 0.8f);
                 ld.triggered = true;
             }
         }
     }
+    return activated;
 }
 
 void GameEngine::CheckWalkTriggers(double prev_x, double prev_y, double cur_x, double cur_y) {
@@ -1432,7 +2168,7 @@ void GameEngine::CheckWalkTriggers(double prev_x, double prev_y, double cur_x, d
     Vec2 a{prev_x, prev_y};
     Vec2 b{cur_x, cur_y};
     for (auto& ld : map_.linedefs) {
-        if (!ld.walk_trigger || ld.special == LineSpecial::None) continue;
+        if (!ld.walk_trigger || ld.monster_only || ld.special == LineSpecial::None) continue;
         if (ld.one_shot && ld.triggered) continue;
         if (ld.v1 < 0 || ld.v2 < 0) continue;
         Vec2 l1{map_.vertices[ld.v1].x, map_.vertices[ld.v1].y};
@@ -1446,11 +2182,37 @@ void GameEngine::CheckWalkTriggers(double prev_x, double prev_y, double cur_x, d
 
 void GameEngine::FireWeapon() {
     static uint32_t rng = 0xCAFEBABEu;
+    auto switch_to_best_ammo = [&]() {
+        if (player_.has_weapon[static_cast<int>(WeaponType::Plasma)] && player_.cells > 0)
+            RequestWeaponSwitch(WeaponType::Plasma);
+        else if (player_.has_weapon[static_cast<int>(WeaponType::SuperShotgun)] && player_.shells >= 2)
+            RequestWeaponSwitch(WeaponType::SuperShotgun);
+        else if (player_.has_weapon[static_cast<int>(WeaponType::Chaingun)] && player_.bullets > 0)
+            RequestWeaponSwitch(WeaponType::Chaingun);
+        else if (player_.has_weapon[static_cast<int>(WeaponType::Shotgun)] && player_.shells > 0)
+            RequestWeaponSwitch(WeaponType::Shotgun);
+        else if (player_.has_weapon[static_cast<int>(WeaponType::Pistol)] && player_.bullets > 0)
+            RequestWeaponSwitch(WeaponType::Pistol);
+        else if (player_.has_weapon[static_cast<int>(WeaponType::Chainsaw)])
+            RequestWeaponSwitch(WeaponType::Chainsaw);
+        else
+            RequestWeaponSwitch(WeaponType::Fist);
+    };
+    auto alert_nearby_enemies = [&]() {
+        for (auto& e : entities_) {
+            if (!e.alive || e.kind != EntityKind::Enemy || e.alerted ||
+                e.anim_state == AnimState::Dying || e.anim_state == AnimState::Dead) continue;
+            if (std::hypot(e.x - player_.x, e.y - player_.y) <= 850.0) {
+                e.alerted = true;
+            }
+        }
+    };
+
     switch (player_.weapon) {
         case WeaponType::Fist:
             player_.weapon_cooldown = 12;
             mixer_.Play(SfxId::Punch, 0.7f);
-            FireHitscan(0.0, 22, 68.0);
+            FireHitscan(0.0, player_.has_berserk ? 220 : 22, 68.0);
             break;
 
         case WeaponType::Chainsaw:
@@ -1460,47 +2222,58 @@ void GameEngine::FireWeapon() {
             break;
 
         case WeaponType::Pistol:
-            if (player_.bullets <= 0) { player_.weapon = WeaponType::Fist; return; }
+            if (player_.bullets <= 0) { switch_to_best_ammo(); return; }
             --player_.bullets;
             player_.weapon_cooldown = 11;
             player_.muzzle_flash = 3;
             mixer_.Play(SfxId::Pistol, 0.85f);
+            alert_nearby_enemies();
             FireHitscan(((GameRng(rng) % 100) / 100.0 - 0.5) * 0.035, 18, 1200.0);
             break;
 
         case WeaponType::Shotgun:
-            if (player_.shells <= 0) {
-                player_.weapon = (player_.bullets > 0) ? WeaponType::Pistol : WeaponType::Fist;
-                return;
-            }
+            if (player_.shells <= 0) { switch_to_best_ammo(); return; }
             --player_.shells;
             player_.weapon_cooldown = 26;
             player_.muzzle_flash = 5;
             mixer_.Play(SfxId::Shotgun, 0.95f);
-            for (int i = 0; i < 6; ++i) {
+            alert_nearby_enemies();
+            for (int i = 0; i < 7; ++i) {
                 double spread = ((GameRng(rng) % 100) / 100.0 - 0.5) * 0.14;
                 FireHitscan(spread, 14, 900.0);
             }
             break;
 
+        case WeaponType::SuperShotgun:
+            if (player_.shells < 2) { switch_to_best_ammo(); return; }
+            player_.shells -= 2;
+            player_.weapon_cooldown = 52;
+            player_.muzzle_flash = 6;
+            mixer_.Play(SfxId::SuperShotgun, 1.0f);
+            alert_nearby_enemies();
+            for (int i = 0; i < 20; ++i) {
+                double spread = ((GameRng(rng) % 100) / 100.0 - 0.5) * 0.24;
+                FireHitscan(spread, 12, 850.0);
+            }
+            break;
+
         case WeaponType::Chaingun:
-            if (player_.bullets <= 0) { player_.weapon = WeaponType::Fist; return; }
+            if (player_.bullets <= 0) { switch_to_best_ammo(); return; }
             --player_.bullets;
             player_.weapon_cooldown = 4;
             player_.muzzle_flash = 2;
             mixer_.Play(SfxId::Pistol, 0.75f);
+            alert_nearby_enemies();
             FireHitscan(((GameRng(rng) % 100) / 100.0 - 0.5) * 0.06, 14, 1200.0);
             break;
 
         case WeaponType::RocketLauncher: {
-            if (player_.rockets <= 0) {
-                player_.weapon = (player_.bullets > 0) ? WeaponType::Pistol : WeaponType::Fist;
-                return;
-            }
+            if (player_.rockets <= 0) { switch_to_best_ammo(); return; }
             --player_.rockets;
             player_.weapon_cooldown = 22;
             player_.muzzle_flash = 5;
             mixer_.Play(SfxId::RocketLaunch, 0.9f);
+            alert_nearby_enemies();
             std::string rspr = (!map_.is_procedural && assets_.FindSprite("MISLA1")) ? "MISLA1" : "FIREBALL";
             SpawnProjectile(player_.x + std::cos(player_.yaw) * 22.0,
                             player_.y + std::sin(player_.yaw) * 22.0,
@@ -1510,14 +2283,12 @@ void GameEngine::FireWeapon() {
         }
 
         case WeaponType::Plasma: {
-            if (player_.cells <= 0) {
-                player_.weapon = (player_.bullets > 0) ? WeaponType::Pistol : WeaponType::Fist;
-                return;
-            }
+            if (player_.cells <= 0) { switch_to_best_ammo(); return; }
             --player_.cells;
             player_.weapon_cooldown = 6;
             player_.muzzle_flash = 2;
             mixer_.Play(SfxId::Plasma, 0.7f);
+            alert_nearby_enemies();
             std::string pspr = (!map_.is_procedural && assets_.FindSprite("PLSSA0")) ? "PLSSA0" : "PLASMA";
             SpawnProjectile(player_.x + std::cos(player_.yaw) * 20.0,
                             player_.y + std::sin(player_.yaw) * 20.0,
@@ -1526,19 +2297,19 @@ void GameEngine::FireWeapon() {
         }
 
         case WeaponType::BFG: {
-            if (player_.cells < 40) {
-                player_.weapon = (player_.bullets > 0) ? WeaponType::Pistol : WeaponType::Fist;
-                return;
-            }
+            if (player_.cells < 40) { switch_to_best_ammo(); return; }
             player_.cells -= 40;
             player_.weapon_cooldown = 36;
             player_.muzzle_flash = 6;
             mixer_.Play(SfxId::BfgFire, 0.95f);
+            alert_nearby_enemies();
             std::string bspr = (!map_.is_procedural && assets_.FindSprite("BFS1A0")) ? "BFS1A0" : "PLASMA";
             SpawnProjectile(player_.x + std::cos(player_.yaw) * 24.0,
                             player_.y + std::sin(player_.yaw) * 24.0,
                             player_.z + 28.0, player_.yaw, 18.0, 250, true, bspr, 1.4, 240.0, 180,
                             "BFE1", "ABCDEF", true);
+            entities_.back().is_bfg_ball = true;
+            entities_.back().bfg_yaw = player_.yaw;
             break;
         }
         default: break;
@@ -1568,6 +2339,36 @@ void GameEngine::FireHitscan(double angle_offset, int damage, double max_dist) {
         }
     }
 
+    // Check shootable/gun-triggered linedefs (G1/GR, e.g. specials 24, 46, 47)
+    int gun_idx = -1;
+    double gun_dist = best_dist;
+    for (size_t i = 0; i < map_.linedefs.size(); ++i) {
+        const auto& ld = map_.linedefs[i];
+        if (!ld.gun_trigger || ld.special == LineSpecial::None) continue;
+        if (ld.one_shot && ld.triggered) continue;
+        if (ld.v1 < 0 || ld.v2 < 0) continue;
+        Vec2 a{map_.vertices[ld.v1].x, map_.vertices[ld.v1].y};
+        Vec2 b{map_.vertices[ld.v2].x, map_.vertices[ld.v2].y};
+        double t = 0.0;
+        if (RaySegmentIntersectT(origin, dir, a, b, t) && t < gun_dist) {
+            Vec2 hit_pt = origin + dir * std::max(0.0, t - 2.0);
+            if (HasLineOfSight(origin.x, origin.y, hit_pt.x, hit_pt.y)) {
+                gun_dist = t;
+                gun_idx = static_cast<int>(i);
+            }
+        }
+    }
+    if (gun_idx >= 0) {
+        Linedef& ld = map_.linedefs[gun_idx];
+        if (ActivateLineSpecial(ld)) {
+            if (SwapSwitchTex(map_, ld, '1', '2')) {
+                mixer_.Play(SfxId::SwitchOn, 0.7f);
+                if (!ld.one_shot) ld.switch_reset_tics = 35;
+            }
+        }
+        return;
+    }
+
     if (hit_idx >= 0) {
         Entity& target = entities_[hit_idx];
         DamageEntity(target, damage);
@@ -1579,6 +2380,39 @@ void GameEngine::FireHitscan(double angle_offset, int damage, double max_dist) {
             SpawnEffect(hx, hy, hz, "BLUD", "ABC", 4, "PUFF", 1.0, true);
         } else {
             SpawnEffect(hx, hy, hz, "PUFF", "ABCD", 3, "PUFF", 0.9, true);
+        }
+    } else if (max_dist > 100.0) {
+        // Spawn bullet puff on nearest opaque wall hit
+        double wall_t = max_dist;
+        bool hit_wall = false;
+        for (const auto& ld : map_.linedefs) {
+            if (ld.v1 < 0 || ld.v2 < 0) continue;
+            bool opaque = (ld.back_side < 0);
+            if (!opaque && ld.front_side >= 0 && ld.back_side >= 0) {
+                int fs = map_.sidedefs[ld.front_side].sector;
+                int bs = map_.sidedefs[ld.back_side].sector;
+                if (fs >= 0 && bs >= 0) {
+                    const Sector& s0 = map_.sectors[fs];
+                    const Sector& s1 = map_.sectors[bs];
+                    if (std::min(s0.ceil_height, s1.ceil_height) <= std::max(s0.floor_height, s1.floor_height) + 4.0) {
+                        opaque = true;
+                    }
+                }
+            }
+            if (!opaque) continue;
+            Vec2 a{map_.vertices[ld.v1].x, map_.vertices[ld.v1].y};
+            Vec2 b{map_.vertices[ld.v2].x, map_.vertices[ld.v2].y};
+            double t = 0.0;
+            if (RaySegmentIntersectT(origin, dir, a, b, t) && t < wall_t) {
+                wall_t = t;
+                hit_wall = true;
+            }
+        }
+        if (hit_wall) {
+            double hx = origin.x + dir.x * std::max(0.0, wall_t - 4.0);
+            double hy = origin.y + dir.y * std::max(0.0, wall_t - 4.0);
+            double hz = player_.z + kPlayerEyeHeight - 6.0;
+            SpawnEffect(hx, hy, hz, "PUFF", "ABCD", 3, "PUFF", 0.85, true);
         }
     }
 }
@@ -1645,13 +2479,20 @@ void GameEngine::SpawnProjectile(double x, double y, double z, double yaw,
 }
 
 void GameEngine::UpdateSectors() {
+    // Revert repeatable SR switch textures (SW2* -> SW1*) after cooldown
+    for (auto& ld : map_.linedefs) {
+        if (ld.switch_reset_tics > 0 && --ld.switch_reset_tics == 0) {
+            SwapSwitchTex(map_, ld, '2', '1');
+        }
+    }
+
     for (auto& s : map_.sectors) {
         // Dynamic doors
         if (s.is_door) {
             if (s.door_open) {
                 if (s.ceil_height < s.door_target) {
-                    s.ceil_height = std::min(s.door_target, s.ceil_height + 4.5);
-                } else if (--s.door_timer <= 0) {
+                    s.ceil_height = std::min(s.door_target, s.ceil_height + s.door_speed);
+                } else if (!s.door_stay_open && --s.door_timer <= 0) {
                     // Don't crush player standing directly inside doorway
                     int psec = map_.PointInSector(player_.x, player_.y);
                     bool player_in = (psec >= 0 && &map_.sectors[psec] == &s);
@@ -1662,23 +2503,28 @@ void GameEngine::UpdateSectors() {
                     }
                 }
             } else if (s.ceil_height > s.floor_height) {
-                s.ceil_height = std::max(s.floor_height, s.ceil_height - 4.0);
+                s.ceil_height = std::max(s.floor_height, s.ceil_height - s.door_speed);
             }
         }
 
-        // Dynamic lifts (lower -> pause -> raise back up)
+        // Dynamic lifts (lower -> pause -> raise back up, or perpetual cycle)
         if (s.is_lift) {
             if (s.lift_down) {
                 if (s.floor_height > s.lift_low) {
-                    s.floor_height = std::max(s.lift_low, s.floor_height - 4.0);
+                    s.floor_height = std::max(s.lift_low, s.floor_height - s.lift_speed);
                     if (s.floor_height == s.lift_low) mixer_.Play(SfxId::LiftStop, 0.7f);
                 } else if (--s.lift_timer <= 0) {
                     s.lift_down = false;
+                    s.lift_timer = 105;
                     mixer_.Play(SfxId::LiftStart, 0.7f);
                 }
-            } else if (s.floor_height < s.base_floor) {
-                s.floor_height = std::min(s.base_floor, s.floor_height + 4.0);
-                if (s.floor_height == s.base_floor) mixer_.Play(SfxId::LiftStop, 0.7f);
+            } else if (s.floor_height < s.lift_high) {
+                s.floor_height = std::min(s.lift_high, s.floor_height + s.lift_speed);
+                if (s.floor_height == s.lift_high) mixer_.Play(SfxId::LiftStop, 0.7f);
+            } else if (s.lift_perpetual && --s.lift_timer <= 0) {
+                s.lift_down = true;
+                s.lift_timer = 105;
+                mixer_.Play(SfxId::LiftStart, 0.7f);
             }
         }
 
@@ -1686,12 +2532,59 @@ void GameEngine::UpdateSectors() {
         if (s.floor_moving) {
             if (s.floor_height < s.floor_target) {
                 s.floor_height = std::min(s.floor_target, s.floor_height + s.floor_speed);
-                if (s.floor_height == s.floor_target) s.floor_moving = false;
+                if (s.floor_height == s.floor_target) {
+                    s.floor_moving = false;
+                    s.base_floor = s.floor_target;
+                }
             } else if (s.floor_height > s.floor_target) {
                 s.floor_height = std::max(s.floor_target, s.floor_height - s.floor_speed);
-                if (s.floor_height == s.floor_target) s.floor_moving = false;
+                if (s.floor_height == s.floor_target) {
+                    s.floor_moving = false;
+                    s.base_floor = s.floor_target;
+                }
             } else {
                 s.floor_moving = false;
+            }
+        }
+
+        // Continuous ceiling lower/raise movers
+        if (s.ceil_moving) {
+            if (s.ceil_height < s.ceil_target) {
+                s.ceil_height = std::min(s.ceil_target, s.ceil_height + s.ceil_speed);
+                if (s.ceil_height == s.ceil_target) s.ceil_moving = false;
+            } else if (s.ceil_height > s.ceil_target) {
+                s.ceil_height = std::max(s.ceil_target, s.ceil_height - s.ceil_speed);
+                if (s.ceil_height == s.ceil_target) s.ceil_moving = false;
+            } else {
+                s.ceil_moving = false;
+            }
+        }
+
+        // Active ceiling crushers
+        if (s.crusher_active) {
+            if (s.crusher_down) {
+                s.ceil_height = std::max(s.crusher_low, s.ceil_height - s.crusher_speed);
+                if (s.ceil_height <= s.crusher_low) {
+                    s.crusher_down = false;
+                }
+            } else {
+                s.ceil_height = std::min(s.crusher_high, s.ceil_height + s.crusher_speed);
+                if (s.ceil_height >= s.crusher_high) {
+                    s.crusher_down = true;
+                }
+            }
+            if ((tick_count_ % 4) == 0 && (s.ceil_height - s.floor_height) < 56.0) {
+                int psec = map_.PointInSector(player_.x, player_.y);
+                if (psec >= 0 && &map_.sectors[psec] == &s) {
+                    DamagePlayer(10);
+                }
+                for (auto& e : entities_) {
+                    if (!e.alive || e.kind != EntityKind::Enemy) continue;
+                    int esec = map_.PointInSector(e.x, e.y);
+                    if (esec >= 0 && &map_.sectors[esec] == &s) {
+                        DamageEntity(e, 10);
+                    }
+                }
             }
         }
 
@@ -1731,9 +2624,15 @@ bool GameEngine::HasLineOfSight(double x1, double y1, double x2, double y2) cons
         if (!opaque && ld.front_side >= 0 && ld.back_side >= 0) {
             int bs = map_.sidedefs[ld.back_side].sector;
             int fs = map_.sidedefs[ld.front_side].sector;
-            if (bs >= 0 && fs >= 0) {
-                if (map_.sectors[bs].ceil_height <= map_.sectors[bs].floor_height + 4.0) {
-                    opaque = true; // closed door blocks LOS!
+            if (bs >= 0 && fs >= 0 &&
+                static_cast<size_t>(bs) < map_.sectors.size() &&
+                static_cast<size_t>(fs) < map_.sectors.size()) {
+                const Sector& s0 = map_.sectors[fs];
+                const Sector& s1 = map_.sectors[bs];
+                double high_floor = std::max(s0.floor_height, s1.floor_height);
+                double low_ceil = std::min(s0.ceil_height, s1.ceil_height);
+                if (low_ceil <= high_floor + 4.0) {
+                    opaque = true; // closed door or pinched ceiling blocks LOS!
                 }
             }
         }
@@ -1745,11 +2644,15 @@ bool GameEngine::HasLineOfSight(double x1, double y1, double x2, double y2) cons
     return true;
 }
 
-void GameEngine::DamageEntity(Entity& e, int amount) {
+void GameEngine::DamageEntity(Entity& e, int amount, uint32_t attacker_id, bool from_player) {
     if (!e.alive || e.anim_state == AnimState::Dying || e.anim_state == AnimState::Dead) return;
     e.hp -= amount;
     e.pain_tics = 6;
     e.alerted = true;
+    // Classic DOOM monster infighting: non-player hit switches enemy target to attacker
+    if (!from_player && attacker_id > 0 && attacker_id != e.id && e.kind == EntityKind::Enemy) {
+        e.target_id = attacker_id;
+    }
 
     if (e.hp <= 0) {
         e.solid = false;
@@ -1777,17 +2680,25 @@ void GameEngine::DamageEntity(Entity& e, int amount) {
             PickupKind drop = e.drop_pickup;
             EnemyArchetype arch = e.archetype;
             PlaySpatial(SfxId::EnemyDeath, ex, ey, 0.85f);
-            ShowMessage(arch == EnemyArchetype::Baron ? "BARON SLAIN!" : "ENEMY DOWN!", 60);
+            ShowMessage(arch == EnemyArchetype::Baron ? "BARON SLAIN!"
+                      : arch == EnemyArchetype::Cyberdemon ? "CYBERDEMON SLAIN!"
+                      : arch == EnemyArchetype::SpiderMastermind ? "MASTERMIND SLAIN!"
+                      : arch == EnemyArchetype::RomeroHead ? "ICON OF SIN DESTROYED!"
+                      : "ENEMY DOWN!", 60);
             if (!map_.is_procedural && !e.sprite_prefix.empty()) {
                 // Keep corpse on floor & play death animation (H -> I -> J -> K -> L)!
                 e.anim_state = AnimState::Dying;
                 e.anim_tics = 0;
                 e.rotatable = false;
                 e.sprite_frame = 'H';
-                if (GetSkillParams(config_.skill).respawn_enemies) {
+                if (GetSkillParams(config_.skill).respawn_enemies &&
+                    arch != EnemyArchetype::CommanderKeen &&
+                    arch != EnemyArchetype::RomeroHead) {
                     e.respawn_timer = GetSkillParams(config_.skill).respawn_tics;
                 }
-            } else if (GetSkillParams(config_.skill).respawn_enemies) {
+            } else if (GetSkillParams(config_.skill).respawn_enemies &&
+                       arch != EnemyArchetype::CommanderKeen &&
+                       arch != EnemyArchetype::RomeroHead) {
                 e.anim_state = AnimState::Dead;
                 e.respawn_timer = GetSkillParams(config_.skill).respawn_tics;
             } else {
@@ -1796,6 +2707,7 @@ void GameEngine::DamageEntity(Entity& e, int amount) {
             // Drop enemy weapon / ammo clip right on the floor (classic DOOM mechanic!)
             if (drop != PickupKind::None) {
                 Entity item;
+                item.id = next_entity_id_++;
                 item.kind = EntityKind::Pickup;
                 item.pickup = drop;
                 int sec = map_.PointInSector(ex, ey);
@@ -1818,6 +2730,7 @@ void GameEngine::DamageEntity(Entity& e, int amount) {
                 }
                 entities_.push_back(std::move(item));
             }
+            CheckBossDeath(arch);
         } else {
             e.alive = false;
         }
@@ -1828,12 +2741,271 @@ void GameEngine::DamageEntity(Entity& e, int amount) {
     }
 }
 
+void GameEngine::CheckBossDeath(EnemyArchetype arch) {
+    auto any_alive = [&](EnemyArchetype a) {
+        for (const auto& o : entities_) {
+            if (o.alive && o.kind == EntityKind::Enemy && o.archetype == a &&
+                o.anim_state != AnimState::Dying && o.anim_state != AnimState::Dead) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto trigger_tag = [&](int tag, LineSpecial sp, int target_mode = 0, bool stay_open = true, bool fast = false) {
+        Linedef synth;
+        synth.tag = tag;
+        synth.special = sp;
+        synth.target_mode = target_mode;
+        synth.stay_open = stay_open;
+        synth.fast = fast;
+        ActivateLineSpecial(synth);
+    };
+
+    if (arch == EnemyArchetype::RomeroHead) {
+        mixer_.Play(SfxId::ExitSwitch, 1.0f);
+        mode_ = GameMode::LevelClear;
+        UpdateMusicForMode();
+        ShowMessage("HELL HAS BEEN DEFEATED!", 140);
+        return;
+    }
+    if (arch == EnemyArchetype::CommanderKeen && !boss_deaths_fired_[3] && !any_alive(arch)) {
+        boss_deaths_fired_[3] = true;
+        trigger_tag(666, LineSpecial::DoorNormal, 0, true, false);
+        ShowMessage("A DOOR OPENED...", 105);
+        return;
+    }
+    if (map_.name == "MAP07") {
+        if (arch == EnemyArchetype::Mancubus && !boss_deaths_fired_[0] && !any_alive(arch)) {
+            boss_deaths_fired_[0] = true;
+            trigger_tag(666, LineSpecial::FloorLower, 0);
+        } else if (arch == EnemyArchetype::Arachnotron && !boss_deaths_fired_[1] && !any_alive(arch)) {
+            boss_deaths_fired_[1] = true;
+            trigger_tag(667, LineSpecial::FloorRaise, 6);
+        }
+    } else if (map_.name == "E1M8" && arch == EnemyArchetype::Baron && !boss_deaths_fired_[0] && !any_alive(arch)) {
+        boss_deaths_fired_[0] = true;
+        trigger_tag(666, LineSpecial::FloorLower, 0);
+    } else if (map_.name == "E2M8" && arch == EnemyArchetype::Cyberdemon && !any_alive(arch)) {
+        mode_ = GameMode::LevelClear;
+        UpdateMusicForMode();
+    } else if (map_.name == "E3M8" && arch == EnemyArchetype::SpiderMastermind && !any_alive(arch)) {
+        mode_ = GameMode::LevelClear;
+        UpdateMusicForMode();
+    } else if (map_.name == "E4M6" && arch == EnemyArchetype::Cyberdemon && !boss_deaths_fired_[0] && !any_alive(arch)) {
+        boss_deaths_fired_[0] = true;
+        trigger_tag(666, LineSpecial::DoorNormal, 0, true, true);
+    } else if (map_.name == "E4M8" && arch == EnemyArchetype::SpiderMastermind && !boss_deaths_fired_[0] && !any_alive(arch)) {
+        boss_deaths_fired_[0] = true;
+        trigger_tag(666, LineSpecial::FloorLower, 0);
+    }
+}
+
+void GameEngine::FireBfgTracers(double yaw) {
+    // Classic DOOM BFG: 40 invisible hitscan tracers across a 90-degree cone from player
+    static uint32_t brng = 0xBFC9000u;
+    size_t orig = entities_.size();
+    for (int i = 0; i < 40; ++i) {
+        double ang = yaw + ((static_cast<double>(i) / 39.0) - 0.5) * kHalfPi;
+        Vec2 dir{std::cos(ang), std::sin(ang)};
+        double best_d = 1024.0;
+        int best_k = -1;
+        for (size_t k = 0; k < orig; ++k) {
+            const auto& e = entities_[k];
+            if (!e.alive || !e.solid || e.kind == EntityKind::Prop) continue;
+            Vec2 to_e{e.x - player_.x, e.y - player_.y};
+            double proj = to_e.Dot(dir);
+            if (proj <= 0.0 || proj >= best_d) continue;
+            if (std::abs(to_e.Cross(dir)) <= e.radius + 6.0 &&
+                HasLineOfSight(player_.x, player_.y, e.x, e.y)) {
+                best_d = proj;
+                best_k = static_cast<int>(k);
+            }
+        }
+        if (best_k >= 0) {
+            int dmg = 15 + static_cast<int>(GameRng(brng) % 46);
+            DamageEntity(entities_[best_k], dmg);
+        }
+    }
+}
+
+void GameEngine::UpdateIconOfSin() {
+    if (!has_boss_shooter_ || boss_targets_.empty() || mode_ != GameMode::Playing) return;
+    if (--boss_cube_timer_ > 0) return;
+    boss_cube_timer_ = 175; // ~5s per spawn cube
+
+    const Vec3& dst = boss_targets_[boss_target_idx_ % boss_targets_.size()];
+    ++boss_target_idx_;
+    double dx = dst.x - boss_shooter_x_;
+    double dy = dst.y - boss_shooter_y_;
+    double dist = std::max(1.0, std::hypot(dx, dy));
+    constexpr double kCubeSpeed = 12.0;
+
+    Entity cube;
+    cube.id = next_entity_id_++;
+    cube.kind = EntityKind::Projectile;
+    cube.is_boss_cube = true;
+    cube.x = boss_shooter_x_;
+    cube.y = boss_shooter_y_;
+    cube.z = boss_shooter_z_;
+    cube.target_x = dst.x;
+    cube.target_y = dst.y;
+    cube.target_z = dst.z;
+    cube.vx = (dx / dist) * kCubeSpeed;
+    cube.vy = (dy / dist) * kCubeSpeed;
+    cube.radius = 12.0;
+    cube.height = 24.0;
+    cube.fullbright = true;
+    cube.center_vertically = true;
+    cube.scale = 1.0;
+    cube.sprite = (!map_.is_procedural && assets_.FindSprite("BOSFA0")) ? "BOSFA0" : "FIREBALL";
+    cube.lifetime = std::max(10, static_cast<int>(std::ceil(dist / kCubeSpeed)));
+    entities_.push_back(cube);
+    PlaySpatial(SfxId::RocketLaunch, boss_shooter_x_, boss_shooter_y_, 0.9f);
+}
+
+void GameEngine::RefreshSaveSlots() {
+    for (int i = 0; i < kSaveSlotCount; ++i) {
+        save_slots_[i] = SaveSlotInfo{};
+        std::string path = "saves/slot" + std::to_string(i + 1) + ".sav";
+        std::ifstream in(path);
+        if (!in) continue;
+        std::string header, mname;
+        int skill = 3, ticks = 0, rev = 0, cmap = 0;
+        double px = 0, py = 0, pz = 0, pyaw = 0;
+        int hp = 100, ar = 0;
+        if ((in >> header >> mname >> skill >> ticks >> rev >> cmap >> px >> py >> pz >> pyaw >> hp >> ar) &&
+            header == "MOOD_DOOM_SAVE_V1") {
+            save_slots_[i].exists = true;
+            save_slots_[i].label = mname + "  HP " + std::to_string(hp) +
+                                   "  [" + GetSkillParams(skill).short_name + "]";
+        }
+    }
+}
+
+bool GameEngine::SaveGame(const std::string& slot) {
+    try {
+        std::filesystem::create_directories("saves");
+        std::string path = "saves/" + slot + ".sav";
+        std::ofstream out(path);
+        if (!out) {
+            PrintConsole("FAILED TO OPEN SAVE: " + path);
+            return false;
+        }
+        out << "MOOD_DOOM_SAVE_V1\n";
+        out << map_.name << " " << config_.skill << " " << tick_count_ << " "
+            << automap_reveal_all_ << " " << has_comp_map_ << "\n";
+        out << player_.x << " " << player_.y << " " << player_.z << " " << player_.yaw << " "
+            << player_.health << " " << player_.armor << " " << player_.armor_class << " "
+            << static_cast<int>(player_.weapon) << " "
+            << player_.bullets << " " << player_.shells << " " << player_.rockets << " " << player_.cells << " "
+            << player_.has_backpack << " " << player_.has_berserk << " "
+            << player_.has_blue_key << " " << player_.has_yellow_key << " " << player_.has_red_key << " "
+            << player_.god_mode << " " << player_.noclip << " "
+            << player_.invuln_tics << " " << player_.invis_tics << " "
+            << player_.radsuit_tics << " " << player_.lightamp_tics << "\n";
+        for (bool hw : player_.has_weapon) out << (hw ? 1 : 0) << " ";
+        out << "\n";
+        out << map_.sectors.size() << "\n";
+        for (const auto& s : map_.sectors) {
+            out << s.floor_height << " " << s.ceil_height << " " << s.light_level << " "
+                << s.door_open << " " << s.door_stay_open << "\n";
+        }
+        out << map_.linedefs.size() << "\n";
+        for (const auto& ld : map_.linedefs) {
+            out << ld.triggered << " " << ld.seen << "\n";
+        }
+        ShowMessage("GAME SAVED (" + slot + ")", 70);
+        PrintConsole("SAVED TO " + path);
+        return true;
+    } catch (...) {
+        PrintConsole("SAVE FAILED");
+        return false;
+    }
+}
+
+bool GameEngine::LoadGame(const std::string& slot) {
+    try {
+        std::string path = "saves/" + slot + ".sav";
+        std::ifstream in(path);
+        if (!in) {
+            PrintConsole("SAVE NOT FOUND: " + path);
+            return false;
+        }
+        std::string header, mname;
+        in >> header;
+        if (header != "MOOD_DOOM_SAVE_V1") {
+            PrintConsole("INVALID SAVE FORMAT");
+            return false;
+        }
+        int skill = 3, ticks = 0, rev = 0, cmap = 0;
+        in >> mname >> skill >> ticks >> rev >> cmap;
+        if (wad_.IsLoaded() && mname != map_.name) {
+            MapData next_map;
+            if (!MapLoader::LoadFromWad(wad_, mname, next_map, nullptr)) {
+                PrintConsole("FAILED TO LOAD MAP: " + mname);
+                return false;
+            }
+            map_ = std::move(next_map);
+        }
+        config_.skill = Clamp(skill, 1, 5);
+        carry_over_player_ = false;
+        RestartLevel();
+        tick_count_ = ticks;
+        automap_reveal_all_ = (rev != 0);
+        has_comp_map_ = (cmap != 0);
+        int weap = 1;
+        in >> player_.x >> player_.y >> player_.z >> player_.yaw
+           >> player_.health >> player_.armor >> player_.armor_class >> weap
+           >> player_.bullets >> player_.shells >> player_.rockets >> player_.cells
+           >> player_.has_backpack >> player_.has_berserk
+           >> player_.has_blue_key >> player_.has_yellow_key >> player_.has_red_key
+           >> player_.god_mode >> player_.noclip
+           >> player_.invuln_tics >> player_.invis_tics
+           >> player_.radsuit_tics >> player_.lightamp_tics;
+        player_.weapon = static_cast<WeaponType>(Clamp(weap, 0, static_cast<int>(WeaponType::Count) - 1));
+        for (size_t i = 0; i < player_.has_weapon.size(); ++i) {
+            int hw = 0;
+            if (in >> hw) player_.has_weapon[i] = (hw != 0);
+        }
+        size_t ns = 0;
+        if (in >> ns && ns == map_.sectors.size()) {
+            for (size_t i = 0; i < ns; ++i) {
+                auto& s = map_.sectors[i];
+                int dopen = 0, dstay = 0;
+                in >> s.floor_height >> s.ceil_height >> s.light_level >> dopen >> dstay;
+                s.door_open = (dopen != 0);
+                s.door_stay_open = (dstay != 0);
+                s.base_floor = s.floor_height;
+            }
+        }
+        size_t nl = 0;
+        if (in >> nl && nl == map_.linedefs.size()) {
+            for (size_t i = 0; i < nl; ++i) {
+                int trig = 0, seen = 0;
+                in >> trig >> seen;
+                map_.linedefs[i].triggered = (trig != 0);
+                map_.linedefs[i].seen = (seen != 0);
+            }
+        }
+        mode_ = GameMode::Playing;
+        ShowMessage("GAME LOADED (" + slot + ")", 70);
+        PrintConsole("LOADED " + path);
+        return true;
+    } catch (...) {
+        PrintConsole("LOAD FAILED");
+        return false;
+    }
+}
+
 void GameEngine::DamagePlayer(int amount, const std::string& msg,
                               bool has_src, double src_x, double src_y) {
-    if (mode_ != GameMode::Playing || amount <= 0 || player_.god_mode) return;
+    if (mode_ != GameMode::Playing || amount <= 0 || player_.god_mode ||
+        player_.invuln_tics > 0) return;
     double mult = GetSkillParams(config_.skill).damage_mult;
     int scaled = std::max(1, static_cast<int>(std::round(amount * mult)));
-    int absorbed = std::min(player_.armor, scaled / 2);
+    // Classic DOOM armor: green (class 1) absorbs 1/3, blue (class 2) absorbs 1/2
+    int absorb_want = (player_.armor_class >= 2) ? (scaled / 2) : (scaled / 3);
+    int absorbed = std::min(player_.armor, absorb_want);
     int hp_lost = scaled - absorbed;
     int raw_hp_after = player_.health - hp_lost;
     player_.armor -= absorbed;
@@ -2002,6 +3174,18 @@ void GameEngine::UpdateEntities() {
                         mixer_.Play(SfxId::PowerUp, 0.9f);
                         taken = true;
                         break;
+                    case PickupKind::HealthBonus:
+                        player_.health = std::min(200, player_.health + 1);
+                        ShowMessage("PICKED UP A HEALTH BONUS.");
+                        ++items_collected_;
+                        taken = true;
+                        break;
+                    case PickupKind::ArmorBonus:
+                        player_.armor = std::min(200, player_.armor + 1);
+                        ShowMessage("PICKED UP AN ARMOR BONUS.");
+                        ++items_collected_;
+                        taken = true;
+                        break;
                     case PickupKind::AmmoClip:
                         if (player_.bullets < player_.max_bullets) {
                             int amt = static_cast<int>(std::round(10 * GetSkillParams(config_.skill).ammo_mult));
@@ -2010,11 +3194,27 @@ void GameEngine::UpdateEntities() {
                             taken = true;
                         }
                         break;
+                    case PickupKind::AmmoBox:
+                        if (player_.bullets < player_.max_bullets) {
+                            int amt = static_cast<int>(std::round(50 * GetSkillParams(config_.skill).ammo_mult));
+                            player_.bullets = std::min(player_.max_bullets, player_.bullets + amt);
+                            ShowMessage("PICKED UP A BOX OF BULLETS.");
+                            taken = true;
+                        }
+                        break;
                     case PickupKind::Shells:
                         if (player_.shells < player_.max_shells) {
-                            int amt = static_cast<int>(std::round(8 * GetSkillParams(config_.skill).ammo_mult));
+                            int amt = static_cast<int>(std::round(4 * GetSkillParams(config_.skill).ammo_mult));
                             player_.shells = std::min(player_.max_shells, player_.shells + amt);
-                            ShowMessage("PICKED UP SHOTGUN SHELLS");
+                            ShowMessage("PICKED UP 4 SHOTGUN SHELLS.");
+                            taken = true;
+                        }
+                        break;
+                    case PickupKind::ShellBox:
+                        if (player_.shells < player_.max_shells) {
+                            int amt = static_cast<int>(std::round(20 * GetSkillParams(config_.skill).ammo_mult));
+                            player_.shells = std::min(player_.max_shells, player_.shells + amt);
+                            ShowMessage("PICKED UP A BOX OF SHOTGUN SHELLS.");
                             taken = true;
                         }
                         break;
@@ -2067,8 +3267,71 @@ void GameEngine::UpdateEntities() {
                         taken = true;
                         break;
                     case PickupKind::Armor:
-                        player_.armor = std::min(player_.max_armor, player_.armor + 100);
-                        ShowMessage("PICKED UP COMBAT ARMOR");
+                        if (player_.armor < 100) {
+                            player_.armor = 100;
+                            player_.armor_class = 1;
+                            ShowMessage("PICKED UP THE ARMOR.");
+                            taken = true;
+                        }
+                        break;
+                    case PickupKind::BlueArmor:
+                        if (player_.armor < 200) {
+                            player_.armor = 200;
+                            player_.armor_class = 2;
+                            ShowMessage("PICKED UP THE MEGAARMOR!");
+                            taken = true;
+                        }
+                        break;
+                    case PickupKind::Megasphere:
+                        player_.health = 200;
+                        player_.armor = 200;
+                        player_.armor_class = 2;
+                        ShowMessage("MEGASPHERE!");
+                        ++items_collected_;
+                        mixer_.Play(SfxId::PowerUp, 0.9f);
+                        taken = true;
+                        break;
+                    case PickupKind::Invulnerability:
+                        player_.invuln_tics = 30 * kTicRate;
+                        ShowMessage("INVULNERABILITY!");
+                        ++items_collected_;
+                        mixer_.Play(SfxId::PowerUp, 0.9f);
+                        taken = true;
+                        break;
+                    case PickupKind::Berserk:
+                        player_.health = std::max(player_.health, 100);
+                        player_.has_berserk = true;
+                        RequestWeaponSwitch(WeaponType::Fist);
+                        ShowMessage("BERSERK!");
+                        ++items_collected_;
+                        mixer_.Play(SfxId::PowerUp, 0.9f);
+                        taken = true;
+                        break;
+                    case PickupKind::Invisibility:
+                        player_.invis_tics = 60 * kTicRate;
+                        ShowMessage("PARTIAL INVISIBILITY!");
+                        ++items_collected_;
+                        mixer_.Play(SfxId::PowerUp, 0.85f);
+                        taken = true;
+                        break;
+                    case PickupKind::RadSuit:
+                        player_.radsuit_tics = 60 * kTicRate;
+                        ShowMessage("RADIATION SHIELDING SUIT");
+                        mixer_.Play(SfxId::PowerUp, 0.8f);
+                        taken = true;
+                        break;
+                    case PickupKind::ComputerMap:
+                        has_comp_map_ = true;
+                        ShowMessage("COMPUTER AREA MAP");
+                        ++items_collected_;
+                        mixer_.Play(SfxId::PowerUp, 0.85f);
+                        taken = true;
+                        break;
+                    case PickupKind::LightAmp:
+                        player_.lightamp_tics = 120 * kTicRate;
+                        ShowMessage("LIGHT AMPLIFICATION VISOR");
+                        ++items_collected_;
+                        mixer_.Play(SfxId::PowerUp, 0.85f);
                         taken = true;
                         break;
                     case PickupKind::Shotgun: {
@@ -2082,6 +3345,21 @@ void GameEngine::UpdateEntities() {
                             }
                             player_.shells = std::min(player_.max_shells, player_.shells + (is_new ? 8 : 4));
                             ShowMessage(is_new ? "YOU GOT THE SHOTGUN!" : "PICKED UP A SHOTGUN.");
+                            taken = true;
+                        }
+                        break;
+                    }
+                    case PickupKind::SuperShotgun: {
+                        int idx = static_cast<int>(WeaponType::SuperShotgun);
+                        bool is_new = !player_.has_weapon[idx];
+                        if (is_new || player_.shells < player_.max_shells) {
+                            player_.has_weapon[idx] = true;
+                            if (is_new) {
+                                RequestWeaponSwitch(WeaponType::SuperShotgun);
+                                player_.face_evil_tics = 70;
+                            }
+                            player_.shells = std::min(player_.max_shells, player_.shells + (is_new ? 8 : 4));
+                            ShowMessage(is_new ? "YOU GOT THE SUPER SHOTGUN!" : "PICKED UP A SUPER SHOTGUN.");
                             taken = true;
                         }
                         break;
@@ -2101,45 +3379,63 @@ void GameEngine::UpdateEntities() {
                         }
                         break;
                     }
-                    case PickupKind::RocketLauncher:
-                        if (!player_.has_weapon[static_cast<int>(WeaponType::RocketLauncher)]) {
-                            player_.face_evil_tics = 70;
+                    case PickupKind::RocketLauncher: {
+                        int idx = static_cast<int>(WeaponType::RocketLauncher);
+                        bool is_new = !player_.has_weapon[idx];
+                        if (is_new || player_.rockets < player_.max_rockets) {
+                            player_.has_weapon[idx] = true;
+                            if (is_new) {
+                                RequestWeaponSwitch(WeaponType::RocketLauncher);
+                                player_.face_evil_tics = 70;
+                            }
+                            player_.rockets = std::min(player_.max_rockets, player_.rockets + 2);
+                            ShowMessage(is_new ? "YOU GOT THE ROCKET LAUNCHER!" : "PICKED UP A ROCKET LAUNCHER.");
+                            taken = true;
                         }
-                        player_.has_weapon[static_cast<int>(WeaponType::RocketLauncher)] = true;
-                        RequestWeaponSwitch(WeaponType::RocketLauncher);
-                        player_.rockets = std::min(player_.max_rockets, player_.rockets + 2);
-                        ShowMessage("YOU GOT THE ROCKET LAUNCHER!");
-                        taken = true;
                         break;
-                    case PickupKind::PlasmaRifle:
-                        if (!player_.has_weapon[static_cast<int>(WeaponType::Plasma)]) {
-                            player_.face_evil_tics = 70;
+                    }
+                    case PickupKind::PlasmaRifle: {
+                        int idx = static_cast<int>(WeaponType::Plasma);
+                        bool is_new = !player_.has_weapon[idx];
+                        if (is_new || player_.cells < player_.max_cells) {
+                            player_.has_weapon[idx] = true;
+                            if (is_new) {
+                                RequestWeaponSwitch(WeaponType::Plasma);
+                                player_.face_evil_tics = 70;
+                            }
+                            player_.cells = std::min(player_.max_cells, player_.cells + 40);
+                            ShowMessage(is_new ? "YOU GOT THE PLASMA GUN!" : "PICKED UP A PLASMA GUN.");
+                            taken = true;
                         }
-                        player_.has_weapon[static_cast<int>(WeaponType::Plasma)] = true;
-                        RequestWeaponSwitch(WeaponType::Plasma);
-                        player_.cells = std::min(player_.max_cells, player_.cells + 40);
-                        ShowMessage("YOU GOT THE PLASMA GUN!");
-                        taken = true;
                         break;
-                    case PickupKind::BFG:
-                        if (!player_.has_weapon[static_cast<int>(WeaponType::BFG)]) {
-                            player_.face_evil_tics = 70;
+                    }
+                    case PickupKind::BFG: {
+                        int idx = static_cast<int>(WeaponType::BFG);
+                        bool is_new = !player_.has_weapon[idx];
+                        if (is_new || player_.cells < player_.max_cells) {
+                            player_.has_weapon[idx] = true;
+                            if (is_new) {
+                                RequestWeaponSwitch(WeaponType::BFG);
+                                player_.face_evil_tics = 70;
+                            }
+                            player_.cells = std::min(player_.max_cells, player_.cells + 40);
+                            ShowMessage(is_new ? "YOU GOT THE BFG9000! OH, YES." : "PICKED UP A BFG9000.");
+                            taken = true;
                         }
-                        player_.has_weapon[static_cast<int>(WeaponType::BFG)] = true;
-                        RequestWeaponSwitch(WeaponType::BFG);
-                        player_.cells = std::min(player_.max_cells, player_.cells + 40);
-                        ShowMessage("YOU GOT THE BFG9000! OH, YES.");
-                        taken = true;
                         break;
-                    case PickupKind::Chainsaw:
-                        if (!player_.has_weapon[static_cast<int>(WeaponType::Chainsaw)]) {
+                    }
+                    case PickupKind::Chainsaw: {
+                        int idx = static_cast<int>(WeaponType::Chainsaw);
+                        bool is_new = !player_.has_weapon[idx];
+                        if (is_new) {
+                            player_.has_weapon[idx] = true;
+                            RequestWeaponSwitch(WeaponType::Chainsaw);
                             player_.face_evil_tics = 70;
+                            ShowMessage("A CHAINSAW! FIND SOME MEAT!");
+                            taken = true;
                         }
-                        player_.has_weapon[static_cast<int>(WeaponType::Chainsaw)] = true;
-                        RequestWeaponSwitch(WeaponType::Chainsaw);
-                        ShowMessage("A CHAINSAW! FIND SOME MEAT!");
-                        taken = true;
                         break;
+                    }
                     case PickupKind::BlueKey:
                         player_.has_blue_key = true;
                         ShowMessage("PICKED UP A BLUE KEYCARD!");
@@ -2175,6 +3471,48 @@ void GameEngine::UpdateEntities() {
         }
 
         if (e.kind == EntityKind::Projectile) {
+            if (e.is_boss_cube) {
+                e.x += e.vx;
+                e.y += e.vy;
+                if (--e.lifetime <= 0) {
+                    // Spawn a random DOOM II monster at the Boss Target spot
+                    static uint32_t crng = 0x30C0B001u;
+                    static const struct { EnemyArchetype a; const char* pref; int hp; double rad; } kPool[] = {
+                        {EnemyArchetype::Imp, "TROO", 60, 19.0},
+                        {EnemyArchetype::Demon, "SARG", 150, 22.0},
+                        {EnemyArchetype::Cacodemon, "HEAD", 220, 24.0},
+                        {EnemyArchetype::HellKnight, "BOS2", 500, 24.0},
+                        {EnemyArchetype::Revenant, "SKEL", 300, 20.0},
+                        {EnemyArchetype::Mancubus, "FATT", 600, 30.0},
+                        {EnemyArchetype::Arachnotron, "BSPI", 500, 32.0},
+                    };
+                    const auto& pick = kPool[GameRng(crng) % 7];
+                    Entity m;
+                    m.id = next_entity_id_++;
+                    m.kind = EntityKind::Enemy;
+                    m.archetype = pick.a;
+                    m.x = e.target_x; m.y = e.target_y; m.z = e.target_z;
+                    m.hp = m.max_hp = pick.hp; m.radius = pick.rad; m.height = 56.0;
+                    m.solid = true; m.alerted = true; m.rotatable = !map_.is_procedural;
+                    m.sprite_prefix = pick.pref; m.sprite_frame = 'A';
+                    m.sprite = std::string(pick.pref) + "A1";
+                    double tx = e.target_x, ty = e.target_y, tz = e.target_z;
+                    e.alive = false;
+                    entities_.push_back(m);
+                    SpawnEffect(tx, ty, tz, "TFOG", "ABCDEF", 4, "PLASMA", 1.0, false);
+                    PlaySpatial(SfxId::Teleport, tx, ty, 0.85f);
+                }
+                continue;
+            }
+            if (e.homing && !e.from_player) {
+                double spd = std::hypot(e.vx, e.vy);
+                double cur_a = std::atan2(e.vy, e.vx);
+                double want_a = std::atan2(player_.y - e.y, player_.x - e.x);
+                double diff = NormalizeAngleSigned(want_a - cur_a);
+                cur_a += Clamp(diff, -0.055, 0.055);
+                e.vx = std::cos(cur_a) * spd;
+                e.vy = std::sin(cur_a) * spd;
+            }
             e.x += e.vx;
             e.y += e.vy;
             if (--e.lifetime <= 0) { e.alive = false; continue; }
@@ -2184,10 +3522,16 @@ void GameEngine::UpdateEntities() {
                 double rad = entities_[i].splash_radius;
                 int sdmg = entities_[i].splash_damage;
                 bool from_pl = entities_[i].from_player;
+                uint32_t oid = entities_[i].owner_id;
+                bool bfg = entities_[i].is_bfg_ball;
+                double bfg_y = entities_[i].bfg_yaw;
                 std::string epref = entities_[i].explosion_prefix;
                 std::string eframes = entities_[i].explosion_frames;
                 bool ecenter = entities_[i].explosion_centered;
                 entities_[i].alive = false;
+                if (bfg) {
+                    FireBfgTracers(bfg_y);
+                }
                 if (rad > 0.0 && sdmg > 0) {
                     PlaySpatial(SfxId::RocketExplode, ex, ey, 0.98f);
                     size_t orig_count = entities_.size();
@@ -2196,12 +3540,13 @@ void GameEngine::UpdateEntities() {
                             entities_[k].kind == EntityKind::Prop) continue;
                         double d = std::hypot(entities_[k].x - ex, entities_[k].y - ey);
                         if (d < rad) {
-                            DamageEntity(entities_[k], static_cast<int>((1.0 - d / rad) * sdmg));
+                            DamageEntity(entities_[k], static_cast<int>((1.0 - d / rad) * sdmg), oid, from_pl);
                         }
                     }
                     double dp = std::hypot(player_.x - ex, player_.y - ey);
-                    if (!from_pl && dp < rad) {
-                        DamagePlayer(static_cast<int>((1.0 - dp / rad) * (sdmg * 0.5)), "", true, ex, ey);
+                    if (dp < rad) {
+                        double scale = from_pl ? 0.65 : 0.5;
+                        DamagePlayer(static_cast<int>((1.0 - dp / rad) * (sdmg * scale)), "", true, ex, ey);
                     }
                 }
                 if (!epref.empty() && !eframes.empty()) {
@@ -2241,7 +3586,7 @@ void GameEngine::UpdateEntities() {
                     if (std::hypot(entities_[k].x - entities_[i].x,
                                    entities_[k].y - entities_[i].y) <
                         entities_[k].radius + entities_[i].radius) {
-                        DamageEntity(entities_[k], entities_[i].damage);
+                        DamageEntity(entities_[k], entities_[i].damage, 0, true);
                         detonate();
                         break;
                     }
@@ -2250,6 +3595,21 @@ void GameEngine::UpdateEntities() {
                 if (std::hypot(player_.x - e.x, player_.y - e.y) < kPlayerRadius + e.radius) {
                     DamagePlayer(e.damage, "", true, e.x, e.y);
                     detonate();
+                } else {
+                    // Enemy projectiles can hit OTHER enemies to spark classic DOOM infighting
+                    size_t orig_count = entities_.size();
+                    for (size_t k = 0; k < orig_count; ++k) {
+                        if (k == i || !entities_[k].alive || !entities_[k].solid ||
+                            entities_[k].kind != EntityKind::Enemy ||
+                            entities_[k].id == entities_[i].owner_id) continue;
+                        if (std::hypot(entities_[k].x - entities_[i].x,
+                                       entities_[k].y - entities_[i].y) <
+                            entities_[k].radius + entities_[i].radius) {
+                            DamageEntity(entities_[k], entities_[i].damage, entities_[i].owner_id, false);
+                            detonate();
+                            break;
+                        }
+                    }
                 }
             }
             continue;
@@ -2313,12 +3673,67 @@ void GameEngine::UpdateEntities() {
                 continue;
             }
 
-            bool flying = (e.archetype == EnemyArchetype::Cacodemon || e.archetype == EnemyArchetype::LostSoul);
-            Vec2 to_p{player_.x - e.x, player_.y - e.y};
+            bool flying = (e.archetype == EnemyArchetype::Cacodemon ||
+                           e.archetype == EnemyArchetype::LostSoul ||
+                           e.archetype == EnemyArchetype::PainElemental);
+            if (e.archetype == EnemyArchetype::CommanderKeen ||
+                e.archetype == EnemyArchetype::RomeroHead) {
+                e.sprite_frame = 'A';
+                continue;
+            }
+            // Arch-Vile periodically resurrects nearby fallen monsters
+            if (e.archetype == EnemyArchetype::ArchVile && (e.anim_tics % 140) == 0) {
+                double ex_v = e.x, ey_v = e.y;
+                bool raised = false;
+                double rx = 0.0, ry = 0.0, rz = 0.0;
+                for (auto& c : entities_) {
+                    if (!c.alive || c.kind != EntityKind::Enemy || c.anim_state != AnimState::Dead) continue;
+                    if (c.archetype == EnemyArchetype::ArchVile ||
+                        c.archetype == EnemyArchetype::Cyberdemon ||
+                        c.archetype == EnemyArchetype::SpiderMastermind ||
+                        c.archetype == EnemyArchetype::CommanderKeen ||
+                        c.archetype == EnemyArchetype::RomeroHead) continue;
+                    if (std::hypot(c.x - ex_v, c.y - ey_v) <= 140.0) {
+                        c.hp = c.max_hp;
+                        c.solid = true;
+                        c.alerted = true;
+                        c.anim_state = AnimState::Idle;
+                        c.anim_tics = 0;
+                        c.sprite_frame = 'A';
+                        c.rotatable = !map_.is_procedural;
+                        c.respawn_timer = -1;
+                        rx = c.x; ry = c.y; rz = c.z;
+                        raised = true;
+                        break;
+                    }
+                }
+                if (raised) {
+                    PlaySpatial(SfxId::Teleport, rx, ry, 0.8f);
+                    SpawnEffect(rx, ry, rz, "TFOG", "ABCDEF", 4, "PLASMA", 1.0, false);
+                    continue; // entities_ may have reallocated
+                }
+            }
+            // Infighting target resolution: chase enemy target_id if still alive, else player
+            double tgt_x = player_.x, tgt_y = player_.y;
+            int tgt_idx = -1;
+            if (e.target_id > 0) {
+                for (size_t k = 0; k < entities_.size(); ++k) {
+                    if (entities_[k].alive && entities_[k].id == e.target_id &&
+                        entities_[k].anim_state != AnimState::Dying &&
+                        entities_[k].anim_state != AnimState::Dead) {
+                        tgt_x = entities_[k].x;
+                        tgt_y = entities_[k].y;
+                        tgt_idx = static_cast<int>(k);
+                        break;
+                    }
+                }
+                if (tgt_idx < 0) e.target_id = 0;
+            }
+            Vec2 to_p{tgt_x - e.x, tgt_y - e.y};
             double dist = to_p.Length();
             const SkillParams sk = GetSkillParams(config_.skill);
             bool los = (dist < (sk.fast_monsters ? 920.0 : 760.0)) &&
-                       HasLineOfSight(e.x, e.y, player_.x, player_.y);
+                       HasLineOfSight(e.x, e.y, tgt_x, tgt_y);
             if (los && !e.alerted) {
                 e.alerted = true;
                 e.attack_cooldown = std::max(e.attack_cooldown, sk.reaction_tics);
@@ -2407,17 +3822,111 @@ void GameEngine::UpdateEntities() {
                 };
                 switch (e.archetype) {
                     case EnemyArchetype::Trooper:
+                    case EnemyArchetype::WolfSS: {
                         PlaySpatial(SfxId::Pistol, e.x, e.y, 0.65f);
-                        DamagePlayer(6, "", true, e.x, e.y);
-                        e.attack_cooldown = scale_cd(48);
+                        double miss = (player_.invis_tics > 0) ? 0.5 : 0.25;
+                        static uint32_t erng = 0x51F7D2A3u;
+                        if ((GameRng(erng) % 100) / 100.0 >= miss) {
+                            DamagePlayer(e.archetype == EnemyArchetype::WolfSS ? 8 : 6, "", true, e.x, e.y);
+                        }
+                        e.attack_cooldown = scale_cd(e.archetype == EnemyArchetype::WolfSS ? 28 : 48);
                         break;
+                    }
+                    case EnemyArchetype::HellKnight: {
+                        PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.85f);
+                        double ex = e.x, ey = e.y, ez = e.z;
+                        uint32_t eid = e.id;
+                        e.attack_cooldown = scale_cd(52);
+                        std::string fb_spr = (!map_.is_procedural && assets_.FindSprite("BAL7A0")) ? "BAL7A0" : "FIREBALL";
+                        SpawnProjectile(ex, ey, ez + 34.0, aim, 11.0 * sk.proj_speed, 16, false, fb_spr, 1.05,
+                                        0.0, 0, "BAL7", "CDE", true);
+                        entities_.back().owner_id = eid;
+                        break;
+                    }
+                    case EnemyArchetype::Arachnotron: {
+                        PlaySpatial(SfxId::Plasma, e.x, e.y, 0.72f);
+                        double ex = e.x, ey = e.y, ez = e.z;
+                        uint32_t eid = e.id;
+                        e.attack_cooldown = scale_cd(18);
+                        std::string pspr = (!map_.is_procedural && assets_.FindSprite("APLSA0")) ? "APLSA0" : "PLASMA";
+                        SpawnProjectile(ex, ey, ez + 22.0, aim, 14.0 * sk.proj_speed, 12, false, pspr, 0.9);
+                        entities_.back().owner_id = eid;
+                        break;
+                    }
+                    case EnemyArchetype::Mancubus: {
+                        PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.92f);
+                        double ex = e.x, ey = e.y, ez = e.z;
+                        uint32_t eid = e.id;
+                        e.attack_cooldown = scale_cd(58);
+                        std::string fspr = (!map_.is_procedural && assets_.FindSprite("MANFA1")) ? "MANFA1" : "FIREBALL";
+                        SpawnProjectile(ex, ey, ez + 32.0, aim - 0.14, 11.0 * sk.proj_speed, 18, false, fspr, 1.05,
+                                        0.0, 0, "MISL", "BCD", true);
+                        entities_.back().owner_id = eid;
+                        SpawnProjectile(ex, ey, ez + 32.0, aim + 0.14, 11.0 * sk.proj_speed, 18, false, fspr, 1.05,
+                                        0.0, 0, "MISL", "BCD", true);
+                        entities_.back().owner_id = eid;
+                        break;
+                    }
+                    case EnemyArchetype::Revenant: {
+                        if (dist <= 62.0) {
+                            PlaySpatial(SfxId::Punch, e.x, e.y, 0.8f);
+                            DamagePlayer(18, "", true, e.x, e.y);
+                            e.attack_cooldown = scale_cd(32);
+                        } else {
+                            PlaySpatial(SfxId::RocketLaunch, e.x, e.y, 0.82f);
+                            double ex = e.x, ey = e.y, ez = e.z;
+                            uint32_t eid = e.id;
+                            e.attack_cooldown = scale_cd(50);
+                            std::string rspr = (!map_.is_procedural && assets_.FindSprite("FATBA1")) ? "FATBA1" : "FIREBALL";
+                            SpawnProjectile(ex, ey, ez + 36.0, aim, 12.0 * sk.proj_speed, 22, false, rspr, 1.0,
+                                            0.0, 0, "MISL", "BCD", true);
+                            entities_.back().homing = true;
+                            entities_.back().owner_id = eid;
+                        }
+                        break;
+                    }
+                    case EnemyArchetype::PainElemental: {
+                        PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.8f);
+                        e.attack_cooldown = scale_cd(80);
+                        int souls = 0;
+                        for (const auto& o : entities_) {
+                            if (o.alive && o.archetype == EnemyArchetype::LostSoul) ++souls;
+                        }
+                        if (souls < 20) {
+                            Entity s;
+                            s.kind = EntityKind::Enemy;
+                            s.archetype = EnemyArchetype::LostSoul;
+                            s.x = e.x + std::cos(aim) * (e.radius + 18.0);
+                            s.y = e.y + std::sin(aim) * (e.radius + 18.0);
+                            s.z = e.z + 8.0; s.yaw = aim;
+                            s.radius = 16.0; s.height = 42.0;
+                            s.hp = s.max_hp = 50;
+                            s.solid = true; s.alerted = true; s.fullbright = true;
+                            s.scale = 0.95;
+                            s.sprite_prefix = "SKUL";
+                            s.sprite_frame = 'A';
+                            s.rotatable = !map_.is_procedural;
+                            s.sprite = (!map_.is_procedural && assets_.FindSprite("SKULA1")) ? "SKULA1" : "FIREBALL";
+                            entities_.push_back(s);
+                        }
+                        break;
+                    }
+                    case EnemyArchetype::ArchVile: {
+                        PlaySpatial(SfxId::RocketExplode, e.x, e.y, 0.9f);
+                        DamagePlayer(24, "ARCH-VILE FLAME!", true, e.x, e.y);
+                        SpawnEffect(player_.x, player_.y, player_.z, "FIRE", "ABCDEFGH", 3, "FIREBALL", 1.1, false);
+                        e.attack_cooldown = scale_cd(95);
+                        break;
+                    }
                     case EnemyArchetype::Imp: {
                         PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.72f);
                         double ex = e.x, ey = e.y, ez = e.z;
+                        uint32_t eid = e.id;
                         e.attack_cooldown = scale_cd(58);
                         std::string fb_spr = (!map_.is_procedural && assets_.FindSprite("BAL1A0")) ? "BAL1A0" : "FIREBALL";
                         SpawnProjectile(ex, ey, ez + 30.0, aim, 9.5 * sk.proj_speed, 10, false, fb_spr, 0.95,
                                         0.0, 0, "BAL1", "CDE", true);
+                        entities_.back().owner_id = eid;
                         break;
                     }
                     case EnemyArchetype::Demon:
@@ -2431,28 +3940,34 @@ void GameEngine::UpdateEntities() {
                     case EnemyArchetype::Cacodemon: {
                         PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.8f);
                         double ex = e.x, ey = e.y, ez = e.z;
+                        uint32_t eid = e.id;
                         e.attack_cooldown = scale_cd(52);
                         std::string fb_spr = (!map_.is_procedural && assets_.FindSprite("BAL2A0")) ? "BAL2A0" : "FIREBALL";
                         SpawnProjectile(ex, ey, ez + 24.0, aim, 10.5 * sk.proj_speed, 15, false, fb_spr, 1.0,
                                         0.0, 0, "BAL2", "CDE", true);
+                        entities_.back().owner_id = eid;
                         break;
                     }
                     case EnemyArchetype::Baron: {
                         PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.9f);
                         double ex = e.x, ey = e.y, ez = e.z;
+                        uint32_t eid = e.id;
                         e.attack_cooldown = scale_cd(46);
                         std::string fb_spr = (!map_.is_procedural && assets_.FindSprite("BAL7A0")) ? "BAL7A0" : "FIREBALL";
                         SpawnProjectile(ex, ey, ez + 36.0, aim, 11.5 * sk.proj_speed, 18, false, fb_spr, 1.15,
                                         0.0, 0, "BAL7", "CDE", true);
+                        entities_.back().owner_id = eid;
                         break;
                     }
                     case EnemyArchetype::Cyberdemon: {
                         PlaySpatial(SfxId::RocketLaunch, e.x, e.y, 0.98f);
                         double ex = e.x, ey = e.y, ez = e.z;
+                        uint32_t eid = e.id;
                         e.attack_cooldown = scale_cd(42);
                         std::string rspr = (!map_.is_procedural && assets_.FindSprite("MISLA1")) ? "MISLA1" : "FIREBALL";
                         SpawnProjectile(ex, ey, ez + 44.0, aim, 15.0 * sk.proj_speed, 35, false, rspr, 1.1,
                                         110.0, 40, "MISL", "BCD", true);
+                        entities_.back().owner_id = eid;
                         break;
                     }
                     case EnemyArchetype::SpiderMastermind:
@@ -2559,7 +4074,7 @@ void GameEngine::ExecuteConsoleCommand(const std::string& raw_cmd) {
         PrintConsole("  CROSSHAIR <0|1>, VOLUME/MUSIC <0-100>");
         PrintConsole("  MUSICENG <OPL2|WAVETABLE|CHIPTUNE>");
         PrintConsole("  GAMMA <0.5-2.5>, BRIGHTNESS <-50..50>");
-        PrintConsole("  MUTE <0|1>, MENU, CLEAR, QUIT");
+        PrintConsole("  MUTE <0|1>, SAVE [NAME], LOAD [NAME], MENU, QUIT");
         PrintConsole("GIVE: ALL, WEAPONS, AMMO, KEYS, HEALTH, ARMOR");
         PrintConsole("  SOULSPHERE, BACKPACK, SHOTGUN, CHAINGUN,");
         PrintConsole("  ROCKET, PLASMA, BFG, CHAINSAW, *KEY");
@@ -2567,6 +4082,14 @@ void GameEngine::ExecuteConsoleCommand(const std::string& raw_cmd) {
     }
     if (cmd == "CLEAR") {
         console_log_.clear();
+        return;
+    }
+    if (cmd == "SAVE") {
+        SaveGame(arg.empty() ? "quick" : arg);
+        return;
+    }
+    if (cmd == "LOAD") {
+        LoadGame(arg.empty() ? "quick" : arg);
         return;
     }
     if (cmd == "QUIT" || cmd == "EXIT") {
@@ -2684,7 +4207,7 @@ void GameEngine::ExecuteConsoleCommand(const std::string& raw_cmd) {
             return;
         }
         if (arg_u == "ALL" || arg_u == "FA") {
-            for (int i = 0; i < 8; ++i) player_.has_weapon[i] = true;
+            for (int i = 0; i < static_cast<int>(player_.has_weapon.size()); ++i) player_.has_weapon[i] = true;
             player_.bullets = player_.max_bullets;
             player_.shells = player_.max_shells;
             player_.rockets = player_.max_rockets;
@@ -2702,7 +4225,7 @@ void GameEngine::ExecuteConsoleCommand(const std::string& raw_cmd) {
             return;
         }
         if (arg_u == "WEAPONS") {
-            for (int i = 0; i < 8; ++i) player_.has_weapon[i] = true;
+            for (int i = 0; i < static_cast<int>(player_.has_weapon.size()); ++i) player_.has_weapon[i] = true;
             PrintConsole("GAVE ALL WEAPONS");
             mixer_.Play(SfxId::Pickup, 0.7f);
             return;
@@ -2759,6 +4282,7 @@ void GameEngine::ExecuteConsoleCommand(const std::string& raw_cmd) {
         if (arg_u == "CHAINSAW") { player_.has_weapon[7] = true; RequestWeaponSwitch(WeaponType::Chainsaw); PrintConsole("GAVE CHAINSAW"); return; }
         if (arg_u == "PISTOL") { player_.has_weapon[1] = true; RequestWeaponSwitch(WeaponType::Pistol); PrintConsole("GAVE PISTOL"); return; }
         if (arg_u == "SHOTGUN") { player_.has_weapon[2] = true; player_.shells = std::min(player_.max_shells, player_.shells + 8); RequestWeaponSwitch(WeaponType::Shotgun); PrintConsole("GAVE SHOTGUN"); return; }
+        if (arg_u == "SSG" || arg_u == "SUPERSHOTGUN") { player_.has_weapon[8] = true; player_.shells = std::min(player_.max_shells, player_.shells + 8); RequestWeaponSwitch(WeaponType::SuperShotgun); PrintConsole("GAVE SUPER SHOTGUN"); return; }
         if (arg_u == "CHAINGUN") { player_.has_weapon[3] = true; player_.bullets = std::min(player_.max_bullets, player_.bullets + 20); RequestWeaponSwitch(WeaponType::Chaingun); PrintConsole("GAVE CHAINGUN"); return; }
         if (arg_u == "ROCKET" || arg_u == "ROCKETLAUNCHER") { player_.has_weapon[4] = true; player_.rockets = std::min(player_.max_rockets, player_.rockets + 5); RequestWeaponSwitch(WeaponType::RocketLauncher); PrintConsole("GAVE ROCKET LAUNCHER"); return; }
         if (arg_u == "PLASMA" || arg_u == "PLASMARIFLE") { player_.has_weapon[5] = true; player_.cells = std::min(player_.max_cells, player_.cells + 40); RequestWeaponSwitch(WeaponType::Plasma); PrintConsole("GAVE PLASMA RIFLE"); return; }
@@ -2880,7 +4404,7 @@ void GameEngine::Render(Framebuffer& fb, int fps) {
         if (config_.hud_size == 3) {
             fb.FillRect(0, hud_top, kScreenWidth, kClassicHudHeight, PackRGBA(6, 10, 6));
         }
-        AutomapRenderer::Render(fb, map_, player_, entities_, automap_reveal_all_, hud_top);
+        AutomapRenderer::Render(fb, map_, player_, entities_, automap_reveal_all_, hud_top, has_comp_map_);
     } else {
         RenderCamera cam;
         cam.x = player_.x;
@@ -2888,7 +4412,7 @@ void GameEngine::Render(Framebuffer& fb, int fps) {
         cam.z = player_.z + kPlayerEyeHeight + player_.view_bob;
         cam.yaw = player_.yaw;
         cam.view_height = view_h;
-        cam.extra_light = (player_.muzzle_flash > 0) ? 48 : 0;
+        cam.extra_light = (player_.lightamp_tics > 0) ? 140 : ((player_.muzzle_flash > 0) ? 48 : 0);
         cam.tick_count = tick_count_;
 
         // Episode-specific sky texture selection (E1->SKY1, E2->SKY2, E3->SKY3, E4->SKY4)
@@ -2923,6 +4447,7 @@ void GameEngine::Render(Framebuffer& fb, int fps) {
                 rs.rotatable = false;
             }
             rs.fullbright = e.fullbright;
+            rs.fuzzy = e.fuzzy;
             rs.center_vertically = e.center_vertically;
             rs.hit_flash = (e.pain_tics > 2 && e.anim_state != AnimState::Dying && e.anim_state != AnimState::Dead);
             int sec = map_.PointInSector(e.x, e.y);
@@ -2952,7 +4477,8 @@ void GameEngine::Render(Framebuffer& fb, int fps) {
     HudRenderer::DrawOverlays(fb, player_, mode_, menu_selection_,
                               console_open_ ? std::string{} : message_, map_.name,
                               (config_.show_fps && !console_open_) ? fps : 0, automap_open_,
-                              map_.is_procedural ? nullptr : &assets_, &stats, &config_);
+                              map_.is_procedural ? nullptr : &assets_, &stats, &config_,
+                              save_slots_.data());
     if (console_open_) {
         RenderConsole(fb);
     }
