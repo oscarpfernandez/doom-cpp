@@ -126,7 +126,7 @@ void GameEngine::UpdateMusicForMode() {
         if (!mixer_.PlayMusicFromWad(wad_, "D_INTRO")) {
             mixer_.PlayMusicFromWad(wad_, "D_" + map_.name);
         }
-    } else if (mode_ == GameMode::LevelClear) {
+    } else if (mode_ == GameMode::LevelClear || mode_ == GameMode::Wiping) {
         mixer_.PlayMusicFromWad(wad_, "D_INTER");
     } else if (mode_ == GameMode::Playing) {
         std::string track = "D_" + map_.name;
@@ -193,6 +193,7 @@ void GameEngine::RestartLevel() {
         player_.pickup_flash = 0.0f;
         player_.muzzle_flash = 0;
         player_.weapon_cooldown = 0;
+        player_.vx = player_.vy = player_.vz = 0.0;
         carry_over_player_ = false;
     }
     entities_.clear();
@@ -202,6 +203,9 @@ void GameEngine::RestartLevel() {
     level_start_tic_ = tick_count_;
     automap_open_ = false;
     has_comp_map_ = false;
+    exit_delay_tics_ = 0;
+    wipe_capture_pending_ = false;
+    wipe_src_.clear();
     next_entity_id_ = 1;
     has_boss_shooter_ = false;
     boss_targets_.clear();
@@ -258,6 +262,9 @@ void GameEngine::ReturnToMainMenu() {
     message_.clear();
     message_timer_ = 0;
     mode_ = GameMode::Title;
+    exit_delay_tics_ = 0;
+    wipe_capture_pending_ = false;
+    wipe_src_.clear();
     menu_selection_ = 0;
     UpdateMusicForMode();
 }
@@ -328,7 +335,7 @@ void GameEngine::SpawnEntitiesFromMap() {
                 e.archetype = EnemyArchetype::Trooper;
                 e.x = t.x; e.y = t.y; e.z = fz; e.yaw = t.angle;
                 e.radius = 18.0; e.height = 54.0;
-                e.hp = e.max_hp = (t.type == 65) ? 70 : (t.type == 9) ? 45 : 30;
+                e.hp = e.max_hp = (t.type == 65) ? 70 : (t.type == 9) ? 30 : 20;
                 e.solid = true; e.scale = 1.0;
                 e.sprite_prefix = (t.type == 65) ? "CPOS" : (t.type == 9) ? "SPOS" : "POSS";
                 e.sprite_frame = 'A';
@@ -1300,6 +1307,36 @@ void GameEngine::Tick(const InputState& input) {
         HandleMenuInput(input);
         return;
     }
+    if (mode_ == GameMode::Exiting) {
+        // Hold briefly on the pressed exit switch (SW2*) before starting the screen melt
+        UpdateSectors();
+        if (--exit_delay_tics_ <= 0) {
+            InitScreenMelt();
+        }
+        return;
+    }
+    if (mode_ == GameMode::Wiping) {
+        // Classic id-Software/DOOM f_wipe.c column melt dissolve
+        if (!wipe_capture_pending_) {
+            bool done = true;
+            for (int x = 0; x < kScreenWidth; ++x) {
+                int& y = wipe_y_[x];
+                if (y < 0) {
+                    ++y;
+                    done = false;
+                } else if (y < kScreenHeight) {
+                    int dy = (y < 16) ? (y + 1) : 8;
+                    y = std::min(kScreenHeight, y + dy);
+                    done = false;
+                }
+            }
+            if (done) {
+                mode_ = GameMode::LevelClear;
+                wipe_src_.clear();
+            }
+        }
+        return;
+    }
     if (mode_ != GameMode::Playing) {
         HandleMenuInput(input);
         return;
@@ -1543,43 +1580,161 @@ void GameEngine::UpdatePlayer(const InputState& input) {
     player_.yaw -= input.mouse_dx * 0.0045 * static_cast<double>(config_.mouse_sensitivity);
     player_.yaw = NormalizeAngle(player_.yaw);
 
-    // Movement vector (respects Always Run setting)
+    // Authentic id-Software/DOOM P_MovePlayer / P_XYMovement / P_ZMovement physics:
+    // - Running carries momentum across ditches & gaps with zero air friction.
+    // - Ground friction = 0xe800/65536 (0.90625) per tic.
+    // - Forward (50) and side (40) thrust add independently (classic strafe-running
+    //   reaches ~21.3 u/tic vs ~16.7 u/tic straight run, needed for wide DOOM2 gaps).
+    constexpr double kFriction = 0.90625;
+    constexpr double kMaxMove = 30.0;
+    constexpr double kForwardScale = 2048.0 / 65536.0; // exact DOOM P_Thrust factor
+
     double move_fwd = (input.forward ? 1.0 : 0.0) - (input.backward ? 1.0 : 0.0);
     double move_side = (input.strafe_right ? 1.0 : 0.0) - (input.strafe_left ? 1.0 : 0.0);
     bool running = config_.always_run ? !input.run : input.run;
-    double speed = running ? 9.5 : 5.8;
+    double fwd_move = running ? 50.0 : 25.0;
+    double side_move = running ? 40.0 : 24.0;
+
+    // Authentic DOOM bounding-radius floor support (tmfloorz): player doesn't drop off
+    // a ledge until their full radius clears it, and catches a far ledge/window sill
+    // as soon as their front edge reaches it within kMaxStepHeight.
+    auto compute_support_floor = [&](double px, double py, double pz, int& out_sec, double& out_ceil) {
+        out_sec = map_.PointInSector(px, py);
+        double floor_h = (out_sec >= 0 && static_cast<size_t>(out_sec) < map_.sectors.size())
+                             ? map_.sectors[out_sec].floor_height
+                             : pz;
+        out_ceil = (out_sec >= 0 && static_cast<size_t>(out_sec) < map_.sectors.size())
+                       ? map_.sectors[out_sec].ceil_height
+                       : (floor_h + kPlayerHeight + 64.0);
+        if (!player_.noclip) {
+            Vec2 pt{px, py};
+            for (const auto& ld : map_.linedefs) {
+                if (ld.back_side < 0 || ld.front_side < 0 || ld.v1 < 0 || ld.v2 < 0) continue;
+                Vec2 a{map_.vertices[ld.v1].x, map_.vertices[ld.v1].y};
+                Vec2 b{map_.vertices[ld.v2].x, map_.vertices[ld.v2].y};
+                if (DistancePointToSegment(pt, a, b) >= kPlayerRadius - 0.5) continue;
+                int fs = map_.sidedefs[ld.front_side].sector;
+                int bs = map_.sidedefs[ld.back_side].sector;
+                for (int si : {fs, bs}) {
+                    if (si < 0 || static_cast<size_t>(si) >= map_.sectors.size()) continue;
+                    double sf = map_.sectors[si].floor_height;
+                    if (sf > floor_h && sf <= pz + kMaxStepHeight) {
+                        floor_h = sf;
+                    }
+                }
+            }
+        }
+        return floor_h;
+    };
+
+    int cur_sec_idx = -1;
+    double cur_ceil = 0.0;
+    double cur_floor = compute_support_floor(player_.x, player_.y, player_.z, cur_sec_idx, cur_ceil);
+    bool on_ground = (player_.z <= cur_floor + 0.25) && (player_.vz <= 0.0);
 
     Vec2 fwd{std::cos(player_.yaw), std::sin(player_.yaw)};
     Vec2 right{std::sin(player_.yaw), -std::cos(player_.yaw)};
-    Vec2 wish = fwd * move_fwd + right * move_side;
-    if (wish.LengthSq() > 1.0) wish = wish.Normalized();
+
+    // Apply player thrust only on the ground (classic DOOM: no air control/stopping)
+    if (on_ground) {
+        if (move_fwd != 0.0) {
+            player_.vx += fwd.x * (move_fwd * fwd_move * kForwardScale);
+            player_.vy += fwd.y * (move_fwd * fwd_move * kForwardScale);
+        }
+        if (move_side != 0.0) {
+            player_.vx += right.x * (move_side * side_move * kForwardScale);
+            player_.vy += right.y * (move_side * side_move * kForwardScale);
+        }
+    }
+
+    player_.vx = Clamp(player_.vx, -kMaxMove, kMaxMove);
+    player_.vy = Clamp(player_.vy, -kMaxMove, kMaxMove);
 
     double prev_x = player_.x;
     double prev_y = player_.y;
-    double dx = wish.x * speed;
-    double dy = wish.y * speed;
-    MoveWithCollision(player_.x, player_.y, player_.z, kPlayerRadius, dx, dy, true);
+    double wish_vx = player_.vx;
+    double wish_vy = player_.vy;
+    MoveWithCollision(player_.x, player_.y, player_.z, kPlayerRadius, wish_vx, wish_vy, true);
     CheckWalkTriggers(prev_x, prev_y, player_.x, player_.y);
 
-    player_.move_speed = std::hypot(player_.x - prev_x, player_.y - prev_y);
-    if (player_.move_speed > 0.5) {
+    double actual_dx = player_.x - prev_x;
+    double actual_dy = player_.y - prev_y;
+    double wish_len = std::hypot(wish_vx, wish_vy);
+    double actual_len = std::hypot(actual_dx, actual_dy);
+
+    // If a wall clipped our movement, keep the sliding velocity component without bouncing back
+    if (actual_len + 0.15 < wish_len) {
+        if (actual_dx * wish_vx < 0.0) {
+            player_.vx = 0.0;
+        } else {
+            player_.vx = actual_dx;
+        }
+        if (actual_dy * wish_vy < 0.0) {
+            player_.vy = 0.0;
+        } else {
+            player_.vy = actual_dy;
+        }
+    }
+
+    // Apply classic DOOM ground friction (zero friction while airborne across ditches!)
+    if (on_ground) {
+        player_.vx *= kFriction;
+        player_.vy *= kFriction;
+        if (std::abs(player_.vx) < 0.0625 && move_fwd == 0.0 && move_side == 0.0) player_.vx = 0.0;
+        if (std::abs(player_.vy) < 0.0625 && move_fwd == 0.0 && move_side == 0.0) player_.vy = 0.0;
+    }
+
+    player_.move_speed = actual_len;
+    if (on_ground && player_.move_speed > 0.5) {
         player_.bob_phase += 0.22;
-        player_.view_bob = std::sin(player_.bob_phase) * 2.8 * std::min(1.0, player_.move_speed / 6.0);
+        player_.view_bob = std::sin(player_.bob_phase) * 2.8 * std::min(1.0, player_.move_speed / 10.0);
     } else {
         player_.view_bob *= 0.8;
     }
 
-    // Sector floor/ceiling tracking & damaging floors (lava/acid)
-    int sec_idx = map_.PointInSector(player_.x, player_.y);
+    // Vertical gravity & sector floor/ceiling tracking (classic DOOM P_ZMovement)
+    int sec_idx = -1;
+    double center_ceil = 0.0;
+    cur_floor = compute_support_floor(player_.x, player_.y, player_.z, sec_idx, center_ceil);
     if (sec_idx >= 0 && static_cast<size_t>(sec_idx) < map_.sectors.size()) {
         player_.sector = sec_idx;
         const Sector& s = map_.sectors[sec_idx];
-        // Smooth step-up/down interpolation
-        player_.z += (s.floor_height - player_.z) * 0.35;
-        if (std::abs(s.floor_height - player_.z) < 0.25) player_.z = s.floor_height;
+        cur_ceil = center_ceil;
+
+        if (player_.z > cur_floor + 0.25) {
+            // Fall under real DOOM gravity so momentum carries across ditches and into windows
+            if (player_.vz == 0.0) {
+                player_.vz = -kGravity * 2.0;
+            } else {
+                player_.vz = std::max(-24.0, player_.vz - kGravity);
+            }
+            player_.z += player_.vz;
+            if (player_.z <= cur_floor) {
+                player_.z = cur_floor;
+                player_.vz = 0.0;
+            }
+        } else if (player_.z < cur_floor - 0.25) {
+            double diff = cur_floor - player_.z;
+            if (diff <= kMaxStepHeight) {
+                // Step smoothly onto stairs and window sills
+                player_.z += std::min(diff, std::max(4.0, diff * 0.5));
+                if (std::abs(cur_floor - player_.z) < 0.25) player_.z = cur_floor;
+            } else {
+                player_.z = cur_floor;
+            }
+            player_.vz = 0.0;
+        } else {
+            player_.z = cur_floor;
+            player_.vz = 0.0;
+        }
+
+        if (cur_ceil >= s.floor_height && player_.z + kPlayerHeight > cur_ceil) {
+            player_.z = std::max(s.floor_height, cur_ceil - kPlayerHeight);
+            if (player_.vz > 0.0) player_.vz = 0.0;
+        }
 
         if (s.special == SectorSpecial::DamageFloor && player_.damage_cooldown <= 0 &&
-            player_.radsuit_tics <= 0) {
+            player_.radsuit_tics <= 0 && player_.z <= s.floor_height + 0.5) {
             DamagePlayer(5, "OUCH! TOXIC FLOOR!");
             player_.damage_cooldown = 22;
         }
@@ -1732,10 +1887,8 @@ bool GameEngine::ActivateLineSpecial(Linedef& ld) {
 
     if (ld.special == LineSpecial::ExitLevel) {
         ld.triggered = true;
-        mixer_.Play(SfxId::ExitSwitch, 0.9f);
-        mode_ = GameMode::LevelClear;
-        UpdateMusicForMode();
-        ShowMessage("LEVEL COMPLETE!");
+        SwapSwitchTex(map_, ld, '1', '2');
+        StartExitSequence(!ld.walk_trigger);
         return true;
     }
 
@@ -1755,6 +1908,7 @@ bool GameEngine::ActivateLineSpecial(Linedef& ld) {
                 player_.y = t.y;
                 player_.yaw = t.angle;
                 player_.z = map_.sectors[sec].floor_height;
+                player_.vx = player_.vy = player_.vz = 0.0;
                 player_.sector = sec;
                 player_.pickup_flash = 0.5f;
 
@@ -2202,8 +2356,11 @@ void GameEngine::FireWeapon() {
         for (auto& e : entities_) {
             if (!e.alive || e.kind != EntityKind::Enemy || e.alerted ||
                 e.anim_state == AnimState::Dying || e.anim_state == AnimState::Dead) continue;
-            if (std::hypot(e.x - player_.x, e.y - player_.y) <= 850.0) {
+            double d = std::hypot(e.x - player_.x, e.y - player_.y);
+            if (d <= 240.0 || (d <= 640.0 && HasLineOfSight(player_.x, player_.y, e.x, e.y))) {
                 e.alerted = true;
+                e.attack_cooldown = std::max(e.attack_cooldown,
+                                             GetSkillParams(config_.skill).reaction_tics + static_cast<int>(e.id % 16));
             }
         }
     };
@@ -2737,8 +2894,34 @@ void GameEngine::DamageEntity(Entity& e, int amount, uint32_t attacker_id, bool 
     } else if (e.kind == EntityKind::Enemy) {
         e.anim_state = AnimState::Pain;
         e.anim_tics = 0;
+        // Classic DOOM pain stagger interrupts and delays enemy attacks
+        e.attack_cooldown = std::max(e.attack_cooldown, 18);
         PlaySpatial(SfxId::EnemyPain, e.x, e.y, 0.72f);
     }
+}
+
+void GameEngine::StartExitSequence(bool switch_pause) {
+    if (mode_ == GameMode::Exiting || mode_ == GameMode::Wiping || mode_ == GameMode::LevelClear) {
+        return;
+    }
+    automap_open_ = false;
+    player_.vx = player_.vy = player_.vz = 0.0;
+    mixer_.Play(SfxId::ExitSwitch, 0.95f);
+    ShowMessage("LEVEL COMPLETE!", 120);
+    exit_delay_tics_ = switch_pause ? 20 : 12; // ~0.57s to clearly see the pressed switch
+    mode_ = GameMode::Exiting;
+}
+
+void GameEngine::InitScreenMelt() {
+    static uint32_t wrng = 0xD0041993u;
+    wipe_y_[0] = -static_cast<int>(GameRng(wrng) % 16);
+    for (int i = 1; i < kScreenWidth; ++i) {
+        int r = static_cast<int>(GameRng(wrng) % 3) - 1;
+        wipe_y_[i] = Clamp(wipe_y_[i - 1] + r, -15, 0);
+    }
+    wipe_capture_pending_ = true;
+    mode_ = GameMode::Wiping;
+    UpdateMusicForMode();
 }
 
 void GameEngine::CheckBossDeath(EnemyArchetype arch) {
@@ -2762,9 +2945,7 @@ void GameEngine::CheckBossDeath(EnemyArchetype arch) {
     };
 
     if (arch == EnemyArchetype::RomeroHead) {
-        mixer_.Play(SfxId::ExitSwitch, 1.0f);
-        mode_ = GameMode::LevelClear;
-        UpdateMusicForMode();
+        StartExitSequence(false);
         ShowMessage("HELL HAS BEEN DEFEATED!", 140);
         return;
     }
@@ -2786,11 +2967,9 @@ void GameEngine::CheckBossDeath(EnemyArchetype arch) {
         boss_deaths_fired_[0] = true;
         trigger_tag(666, LineSpecial::FloorLower, 0);
     } else if (map_.name == "E2M8" && arch == EnemyArchetype::Cyberdemon && !any_alive(arch)) {
-        mode_ = GameMode::LevelClear;
-        UpdateMusicForMode();
+        StartExitSequence(false);
     } else if (map_.name == "E3M8" && arch == EnemyArchetype::SpiderMastermind && !any_alive(arch)) {
-        mode_ = GameMode::LevelClear;
-        UpdateMusicForMode();
+        StartExitSequence(false);
     } else if (map_.name == "E4M6" && arch == EnemyArchetype::Cyberdemon && !boss_deaths_fired_[0] && !any_alive(arch)) {
         boss_deaths_fired_[0] = true;
         trigger_tag(666, LineSpecial::DoorNormal, 0, true, true);
@@ -3736,7 +3915,9 @@ void GameEngine::UpdateEntities() {
                        HasLineOfSight(e.x, e.y, tgt_x, tgt_y);
             if (los && !e.alerted) {
                 e.alerted = true;
-                e.attack_cooldown = std::max(e.attack_cooldown, sk.reaction_tics);
+                // Stagger initial reaction across enemies so rooms don't fire simultaneously
+                e.attack_cooldown = std::max(e.attack_cooldown,
+                                             sk.reaction_tics + static_cast<int>((e.id * 7 + tick_count_) % 18));
             }
             if (!e.alerted) {
                 UpdateEntityVertical(e, i, flying);
@@ -3749,9 +3930,9 @@ void GameEngine::UpdateEntities() {
             bool melee_only = (e.archetype == EnemyArchetype::Demon || e.archetype == EnemyArchetype::LostSoul);
             double desired_range = melee_only ? 44.0
                                  : (e.archetype == EnemyArchetype::Trooper ||
-                                    e.archetype == EnemyArchetype::SpiderMastermind) ? 140.0 : 120.0;
-            double base_speed = (e.archetype == EnemyArchetype::Demon) ? 3.5
-                              : (e.archetype == EnemyArchetype::LostSoul) ? 4.2
+                                    e.archetype == EnemyArchetype::SpiderMastermind) ? 160.0 : 130.0;
+            double base_speed = (e.archetype == EnemyArchetype::Demon) ? 3.8
+                              : (e.archetype == EnemyArchetype::LostSoul) ? 2.6
                               : (e.archetype == EnemyArchetype::Cyberdemon) ? 2.6
                               : (e.archetype == EnemyArchetype::Baron) ? 2.3
                               : (e.archetype == EnemyArchetype::Cacodemon) ? 2.1 : 1.9;
@@ -3814,29 +3995,37 @@ void GameEngine::UpdateEntities() {
                 e.sprite_frame = 'A';
             }
 
-            // Attack player if in sight (skill-scaled cooldown & projectile speed)
-            if (los && e.attack_cooldown <= 0) {
+            // Attack player if in sight (vanilla-paced cooldowns & distance-scaled accuracy)
+            if (los && e.attack_cooldown <= 0 && e.pain_tics <= 0) {
+                static uint32_t erng = 0x51F7D2A3u;
+                // Classic DOOM P_CheckMissileRange: farther enemies sometimes keep advancing
+                if (!melee_only && dist > 280.0 && (GameRng(erng) % 100) < 35) {
+                    e.attack_cooldown = 16;
+                } else {
                 double aim = std::atan2(to_p.y, to_p.x);
                 auto scale_cd = [&](int base_cd) {
-                    return std::max(6, static_cast<int>(std::round(base_cd * sk.cooldown_mult)));
+                    return std::max(8, static_cast<int>(std::round(base_cd * sk.cooldown_mult)));
+                };
+                auto hitscan_hits = [&]() -> bool {
+                    double miss = Clamp(0.32 + dist / 1400.0, 0.30, 0.80);
+                    if (player_.invis_tics > 0) miss = std::min(0.92, miss + 0.25);
+                    return (GameRng(erng) % 100) / 100.0 >= miss;
                 };
                 switch (e.archetype) {
                     case EnemyArchetype::Trooper:
                     case EnemyArchetype::WolfSS: {
                         PlaySpatial(SfxId::Pistol, e.x, e.y, 0.65f);
-                        double miss = (player_.invis_tics > 0) ? 0.5 : 0.25;
-                        static uint32_t erng = 0x51F7D2A3u;
-                        if ((GameRng(erng) % 100) / 100.0 >= miss) {
-                            DamagePlayer(e.archetype == EnemyArchetype::WolfSS ? 8 : 6, "", true, e.x, e.y);
+                        if (hitscan_hits()) {
+                            DamagePlayer(e.archetype == EnemyArchetype::WolfSS ? 7 : 5, "", true, e.x, e.y);
                         }
-                        e.attack_cooldown = scale_cd(e.archetype == EnemyArchetype::WolfSS ? 28 : 48);
+                        e.attack_cooldown = scale_cd(e.archetype == EnemyArchetype::WolfSS ? 40 : 62);
                         break;
                     }
                     case EnemyArchetype::HellKnight: {
                         PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.85f);
                         double ex = e.x, ey = e.y, ez = e.z;
                         uint32_t eid = e.id;
-                        e.attack_cooldown = scale_cd(52);
+                        e.attack_cooldown = scale_cd(66);
                         std::string fb_spr = (!map_.is_procedural && assets_.FindSprite("BAL7A0")) ? "BAL7A0" : "FIREBALL";
                         SpawnProjectile(ex, ey, ez + 34.0, aim, 11.0 * sk.proj_speed, 16, false, fb_spr, 1.05,
                                         0.0, 0, "BAL7", "CDE", true);
@@ -3847,9 +4036,9 @@ void GameEngine::UpdateEntities() {
                         PlaySpatial(SfxId::Plasma, e.x, e.y, 0.72f);
                         double ex = e.x, ey = e.y, ez = e.z;
                         uint32_t eid = e.id;
-                        e.attack_cooldown = scale_cd(18);
+                        e.attack_cooldown = scale_cd(26);
                         std::string pspr = (!map_.is_procedural && assets_.FindSprite("APLSA0")) ? "APLSA0" : "PLASMA";
-                        SpawnProjectile(ex, ey, ez + 22.0, aim, 14.0 * sk.proj_speed, 12, false, pspr, 0.9);
+                        SpawnProjectile(ex, ey, ez + 22.0, aim, 13.0 * sk.proj_speed, 10, false, pspr, 0.9);
                         entities_.back().owner_id = eid;
                         break;
                     }
@@ -3857,12 +4046,12 @@ void GameEngine::UpdateEntities() {
                         PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.92f);
                         double ex = e.x, ey = e.y, ez = e.z;
                         uint32_t eid = e.id;
-                        e.attack_cooldown = scale_cd(58);
+                        e.attack_cooldown = scale_cd(74);
                         std::string fspr = (!map_.is_procedural && assets_.FindSprite("MANFA1")) ? "MANFA1" : "FIREBALL";
-                        SpawnProjectile(ex, ey, ez + 32.0, aim - 0.14, 11.0 * sk.proj_speed, 18, false, fspr, 1.05,
+                        SpawnProjectile(ex, ey, ez + 32.0, aim - 0.14, 10.5 * sk.proj_speed, 16, false, fspr, 1.05,
                                         0.0, 0, "MISL", "BCD", true);
                         entities_.back().owner_id = eid;
-                        SpawnProjectile(ex, ey, ez + 32.0, aim + 0.14, 11.0 * sk.proj_speed, 18, false, fspr, 1.05,
+                        SpawnProjectile(ex, ey, ez + 32.0, aim + 0.14, 10.5 * sk.proj_speed, 16, false, fspr, 1.05,
                                         0.0, 0, "MISL", "BCD", true);
                         entities_.back().owner_id = eid;
                         break;
@@ -3870,15 +4059,15 @@ void GameEngine::UpdateEntities() {
                     case EnemyArchetype::Revenant: {
                         if (dist <= 62.0) {
                             PlaySpatial(SfxId::Punch, e.x, e.y, 0.8f);
-                            DamagePlayer(18, "", true, e.x, e.y);
-                            e.attack_cooldown = scale_cd(32);
+                            DamagePlayer(16, "", true, e.x, e.y);
+                            e.attack_cooldown = scale_cd(40);
                         } else {
                             PlaySpatial(SfxId::RocketLaunch, e.x, e.y, 0.82f);
                             double ex = e.x, ey = e.y, ez = e.z;
                             uint32_t eid = e.id;
-                            e.attack_cooldown = scale_cd(50);
+                            e.attack_cooldown = scale_cd(64);
                             std::string rspr = (!map_.is_procedural && assets_.FindSprite("FATBA1")) ? "FATBA1" : "FIREBALL";
-                            SpawnProjectile(ex, ey, ez + 36.0, aim, 12.0 * sk.proj_speed, 22, false, rspr, 1.0,
+                            SpawnProjectile(ex, ey, ez + 36.0, aim, 10.5 * sk.proj_speed, 18, false, rspr, 1.0,
                                             0.0, 0, "MISL", "BCD", true);
                             entities_.back().homing = true;
                             entities_.back().owner_id = eid;
@@ -3887,13 +4076,14 @@ void GameEngine::UpdateEntities() {
                     }
                     case EnemyArchetype::PainElemental: {
                         PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.8f);
-                        e.attack_cooldown = scale_cd(80);
+                        e.attack_cooldown = scale_cd(95);
                         int souls = 0;
                         for (const auto& o : entities_) {
                             if (o.alive && o.archetype == EnemyArchetype::LostSoul) ++souls;
                         }
                         if (souls < 20) {
                             Entity s;
+                            s.id = next_entity_id_++;
                             s.kind = EntityKind::Enemy;
                             s.archetype = EnemyArchetype::LostSoul;
                             s.x = e.x + std::cos(aim) * (e.radius + 18.0);
@@ -3913,16 +4103,16 @@ void GameEngine::UpdateEntities() {
                     }
                     case EnemyArchetype::ArchVile: {
                         PlaySpatial(SfxId::RocketExplode, e.x, e.y, 0.9f);
-                        DamagePlayer(24, "ARCH-VILE FLAME!", true, e.x, e.y);
+                        DamagePlayer(20, "ARCH-VILE FLAME!", true, e.x, e.y);
                         SpawnEffect(player_.x, player_.y, player_.z, "FIRE", "ABCDEFGH", 3, "FIREBALL", 1.1, false);
-                        e.attack_cooldown = scale_cd(95);
+                        e.attack_cooldown = scale_cd(120);
                         break;
                     }
                     case EnemyArchetype::Imp: {
                         PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.72f);
                         double ex = e.x, ey = e.y, ez = e.z;
                         uint32_t eid = e.id;
-                        e.attack_cooldown = scale_cd(58);
+                        e.attack_cooldown = scale_cd(72);
                         std::string fb_spr = (!map_.is_procedural && assets_.FindSprite("BAL1A0")) ? "BAL1A0" : "FIREBALL";
                         SpawnProjectile(ex, ey, ez + 30.0, aim, 9.5 * sk.proj_speed, 10, false, fb_spr, 0.95,
                                         0.0, 0, "BAL1", "CDE", true);
@@ -3934,16 +4124,16 @@ void GameEngine::UpdateEntities() {
                         if (dist <= 62.0) {
                             PlaySpatial(SfxId::Punch, e.x, e.y, 0.75f);
                             DamagePlayer(e.archetype == EnemyArchetype::Demon ? 12 : 8, "", true, e.x, e.y);
-                            e.attack_cooldown = scale_cd(36);
+                            e.attack_cooldown = scale_cd(42);
                         }
                         break;
                     case EnemyArchetype::Cacodemon: {
                         PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.8f);
                         double ex = e.x, ey = e.y, ez = e.z;
                         uint32_t eid = e.id;
-                        e.attack_cooldown = scale_cd(52);
+                        e.attack_cooldown = scale_cd(68);
                         std::string fb_spr = (!map_.is_procedural && assets_.FindSprite("BAL2A0")) ? "BAL2A0" : "FIREBALL";
-                        SpawnProjectile(ex, ey, ez + 24.0, aim, 10.5 * sk.proj_speed, 15, false, fb_spr, 1.0,
+                        SpawnProjectile(ex, ey, ez + 24.0, aim, 10.0 * sk.proj_speed, 15, false, fb_spr, 1.0,
                                         0.0, 0, "BAL2", "CDE", true);
                         entities_.back().owner_id = eid;
                         break;
@@ -3952,9 +4142,9 @@ void GameEngine::UpdateEntities() {
                         PlaySpatial(SfxId::EnemyFire, e.x, e.y, 0.9f);
                         double ex = e.x, ey = e.y, ez = e.z;
                         uint32_t eid = e.id;
-                        e.attack_cooldown = scale_cd(46);
+                        e.attack_cooldown = scale_cd(62);
                         std::string fb_spr = (!map_.is_procedural && assets_.FindSprite("BAL7A0")) ? "BAL7A0" : "FIREBALL";
-                        SpawnProjectile(ex, ey, ez + 36.0, aim, 11.5 * sk.proj_speed, 18, false, fb_spr, 1.15,
+                        SpawnProjectile(ex, ey, ez + 36.0, aim, 11.0 * sk.proj_speed, 18, false, fb_spr, 1.15,
                                         0.0, 0, "BAL7", "CDE", true);
                         entities_.back().owner_id = eid;
                         break;
@@ -3963,19 +4153,22 @@ void GameEngine::UpdateEntities() {
                         PlaySpatial(SfxId::RocketLaunch, e.x, e.y, 0.98f);
                         double ex = e.x, ey = e.y, ez = e.z;
                         uint32_t eid = e.id;
-                        e.attack_cooldown = scale_cd(42);
+                        e.attack_cooldown = scale_cd(56);
                         std::string rspr = (!map_.is_procedural && assets_.FindSprite("MISLA1")) ? "MISLA1" : "FIREBALL";
-                        SpawnProjectile(ex, ey, ez + 44.0, aim, 15.0 * sk.proj_speed, 35, false, rspr, 1.1,
+                        SpawnProjectile(ex, ey, ez + 44.0, aim, 14.0 * sk.proj_speed, 30, false, rspr, 1.1,
                                         110.0, 40, "MISL", "BCD", true);
                         entities_.back().owner_id = eid;
                         break;
                     }
                     case EnemyArchetype::SpiderMastermind:
                         PlaySpatial(SfxId::Shotgun, e.x, e.y, 0.72f);
-                        DamagePlayer(10, "", true, e.x, e.y);
-                        e.attack_cooldown = scale_cd(16);
+                        if (hitscan_hits()) {
+                            DamagePlayer(6, "", true, e.x, e.y);
+                        }
+                        e.attack_cooldown = scale_cd(22);
                         break;
                     default: break;
+                }
                 }
             }
         }
@@ -4400,12 +4593,25 @@ void GameEngine::Render(Framebuffer& fb, int fps) {
     const int hud_top = (config_.hud_size == 3)
                             ? (kScreenHeight - kClassicHudHeight)
                             : view_h;
+    // During exit dissolve (Wiping), capture the live exit frame once, then melt it away
+    // column-by-column to reveal the intermission summary screen underneath.
+    if (mode_ == GameMode::Wiping && wipe_capture_pending_) {
+        GameMode saved_mode = mode_;
+        mode_ = GameMode::Exiting;
+        Render(fb, fps);
+        const size_t px_count = static_cast<size_t>(kScreenWidth) * kScreenHeight;
+        wipe_src_.assign(fb.Data(), fb.Data() + px_count);
+        mode_ = saved_mode;
+        wipe_capture_pending_ = false;
+    }
+
+    const bool draw_live_world = (mode_ != GameMode::Wiping);
     if (automap_open_ && mode_ == GameMode::Playing) {
         if (config_.hud_size == 3) {
             fb.FillRect(0, hud_top, kScreenWidth, kClassicHudHeight, PackRGBA(6, 10, 6));
         }
         AutomapRenderer::Render(fb, map_, player_, entities_, automap_reveal_all_, hud_top, has_comp_map_);
-    } else {
+    } else if (draw_live_world) {
         RenderCamera cam;
         cam.x = player_.x;
         cam.y = player_.y;
@@ -4449,7 +4655,7 @@ void GameEngine::Render(Framebuffer& fb, int fps) {
             rs.fullbright = e.fullbright;
             rs.fuzzy = e.fuzzy;
             rs.center_vertically = e.center_vertically;
-            rs.hit_flash = (e.pain_tics > 2 && e.anim_state != AnimState::Dying && e.anim_state != AnimState::Dead);
+            rs.hit_flash = false; // Classic DOOM shows pain frame ('G') and blood, no white flash
             int sec = map_.PointInSector(e.x, e.y);
             rs.light_level = (sec >= 0 && static_cast<size_t>(sec) < map_.sectors.size())
                                  ? map_.sectors[sec].light_level
@@ -4459,7 +4665,7 @@ void GameEngine::Render(Framebuffer& fb, int fps) {
 
         renderer_.RenderScene(fb, map_, assets_, cam, sprites);
 
-        if (mode_ == GameMode::Playing || mode_ == GameMode::Paused) {
+        if (mode_ == GameMode::Playing || mode_ == GameMode::Paused || mode_ == GameMode::Exiting) {
             HudRenderer::DrawWeapon(fb, player_, tick_count_, map_.is_procedural ? nullptr : &assets_, hud_top);
         }
     }
@@ -4472,17 +4678,34 @@ void GameEngine::Render(Framebuffer& fb, int fps) {
     stats.seconds = std::max(0, (tick_count_ - level_start_tic_) / kTicRate);
     stats.next_map = NextMapName();
 
-    HudRenderer::DrawStatusBar(fb, player_, tick_count_, EnemiesRemaining(), total_enemies_,
-                               map_.is_procedural ? nullptr : &assets_, config_.hud_size);
-    HudRenderer::DrawOverlays(fb, player_, mode_, menu_selection_,
+    GameMode overlay_mode = (mode_ == GameMode::Wiping) ? GameMode::LevelClear : mode_;
+    if (mode_ != GameMode::Wiping) {
+        HudRenderer::DrawStatusBar(fb, player_, tick_count_, EnemiesRemaining(), total_enemies_,
+                                   map_.is_procedural ? nullptr : &assets_, config_.hud_size);
+    }
+    HudRenderer::DrawOverlays(fb, player_, overlay_mode, menu_selection_,
                               console_open_ ? std::string{} : message_, map_.name,
                               (config_.show_fps && !console_open_) ? fps : 0, automap_open_,
                               map_.is_procedural ? nullptr : &assets_, &stats, &config_,
                               save_slots_.data());
+    if (mode_ == GameMode::Wiping) {
+        fb.ApplyGammaBrightness(config_.gamma, config_.brightness);
+        if (wipe_src_.size() == static_cast<size_t>(kScreenWidth) * kScreenHeight) {
+            uint32_t* dst = fb.Data();
+            for (int x = 0; x < kScreenWidth; ++x) {
+                int oy = std::max(0, wipe_y_[x]);
+                for (int y = oy; y < kScreenHeight; ++y) {
+                    dst[y * kScreenWidth + x] = wipe_src_[(y - oy) * kScreenWidth + x];
+                }
+            }
+        }
+    }
     if (console_open_) {
         RenderConsole(fb);
     }
-    fb.ApplyGammaBrightness(config_.gamma, config_.brightness);
+    if (mode_ != GameMode::Wiping) {
+        fb.ApplyGammaBrightness(config_.gamma, config_.brightness);
+    }
 }
 
 } // namespace doom

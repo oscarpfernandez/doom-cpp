@@ -187,6 +187,8 @@ private:
     void DamagePlayer(int amount, const std::string& msg = "",
                       bool has_src = false, double src_x = 0.0, double src_y = 0.0);
     void CheckBossDeath(EnemyArchetype arch);
+    void StartExitSequence(bool switch_pause);
+    void InitScreenMelt();
     void FireBfgTracers(double yaw);
     void UpdateIconOfSin();
     void ShowMessage(const std::string& msg, int duration_tics = 105);
@@ -218,6 +220,10 @@ private:
     bool automap_open_ = false;
     bool automap_reveal_all_ = false;
     bool has_comp_map_ = false;
+    int exit_delay_tics_ = 0;
+    bool wipe_capture_pending_ = false;
+    std::vector<uint32_t> wipe_src_;
+    std::array<int, kScreenWidth> wipe_y_{};
     uint32_t next_entity_id_ = 1;
     bool has_boss_shooter_ = false;
     double boss_shooter_x_ = 0.0;

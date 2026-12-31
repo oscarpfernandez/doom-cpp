@@ -779,7 +779,7 @@ void HudRenderer::DrawOverlays(Framebuffer& fb, const PlayerState& player, GameM
         fb.ApplyTint(vh, 240, 200, 60, player.pickup_flash * 0.35f);
     }
 
-    if (mode == GameMode::Playing) {
+    if (mode == GameMode::Playing || mode == GameMode::Exiting) {
         const bool draw_crosshair = config ? config->show_crosshair : true;
         if (!automap_open && draw_crosshair) {
             // Subtle crisp crosshair
